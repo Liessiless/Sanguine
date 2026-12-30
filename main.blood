@@ -2,7 +2,7 @@
 // Fetch: Blood's own http package (http.Client.Host, TLS 1.3 via pkg/tls —
 // early pre-alpha, unaudited; see NOTES.md). Parse + render: hand-written
 // HTML tokenizer below, outputting clean Markdown for agents/humans.
-// No JavaScript execution, no CSS layout, no DOM — see NOTES.md.
+// No JavaScript execution, no CSS layout; DOM-lite selectors since v0.4.
 namespace blood_browser
 
 fn decode_entities(s: str) -> str {
@@ -31,19 +31,95 @@ fn clean_text(s: str) -> str {
     out
 }
 
-// Extract attribute `name` (lowercase) from a tag's inner text.
-// Handles double-quoted, single-quoted and unquoted values; tries
-// lower/Capitalized/UPPER spellings (byte-slicing a tag could split UTF-8).
-fn attr(tag: str, name: str) -> str {
-    let cap = if name == "href" { "Href" } else if name == "alt" { "Alt" } else if name == "content" { "Content" } else if name == "name" { "Name" } else if name == "property" { "Property" } else { "Src" }
-    let up = if name == "href" { "HREF" } else if name == "alt" { "ALT" } else if name == "content" { "CONTENT" } else if name == "name" { "NAME" } else if name == "property" { "PROPERTY" } else { "SRC" }
-    let needle = "$name="
-    let at = try { tag.find(needle)? } catch { _ =>
-        try { tag.find("$cap=")? } catch { _ =>
-            try { tag.find("$up=")? } catch { _ => return "" }
+fn lower_ascii(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+            i = i + 1
+        } else if b < 128 {
+            out.push_byte(b)
+            i = i + 1
+        } else {
+            // copy one whole UTF-8 char (push_byte is ASCII-only)
+            let n: u64 = if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            let end = if i + n <= s.len() { i + n } else { s.len() }
+            out.push(s[i..end].clone())
+            i = end
         }
     }
-    let start = at + needle.len()
+    out
+}
+
+fn upper_ascii(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 {
+            out.push_byte(b - 32)
+            i = i + 1
+        } else if b < 128 {
+            out.push_byte(b)
+            i = i + 1
+        } else {
+            let n: u64 = if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            let end = if i + n <= s.len() { i + n } else { s.len() }
+            out.push(s[i..end].clone())
+            i = end
+        }
+    }
+    out
+}
+
+fn cap_first(s: str) -> str {
+    if s.len() == 0 { return s.clone() }
+    let b = s.byte(0)
+    if b >= 97 && b <= 122 {
+        let out: str = ""
+        out.push_byte(b - 32)
+        out.push(s[1..s.len()].clone())
+        return out
+    }
+    s.clone()
+}
+
+// Value-start offset of `variant=` in tag inner text, requiring a
+// whitespace boundary before the name (so data-href never matches href).
+// Returns tag.len() + 100 when absent.
+fn attr_value_start(tag: str, variant: str) -> u64 {
+    let needle = "$variant="
+    let offset: u64 = 0
+    while offset < tag.len() {
+        let rest = tag[offset..tag.len()].clone()
+        let at = try { rest.find(needle)? } catch { _ => return tag.len() + 100 }
+        let abs = offset + at
+        if abs == 0 {
+            return abs + needle.len()
+        }
+        let before = tag.byte(abs - 1)
+        if before == 32 || before == 9 || before == 10 || before == 13 {
+            return abs + needle.len()
+        }
+        offset = abs + 1
+    }
+    tag.len() + 100
+}
+
+// Extract attribute `name` (lowercase) from a tag's inner text.
+// Handles double-quoted, single-quoted and unquoted values; tries
+// lower/Capitalized/UPPER spellings of the name (mixed case like HrEf
+// is not matched).
+fn attr(tag: str, name: str) -> str {
+    let start = attr_value_start(tag, name)
+    if start > tag.len() {
+        start = attr_value_start(tag, cap_first(name))
+    }
+    if start > tag.len() {
+        start = attr_value_start(tag, upper_ascii(name))
+    }
     if start >= tag.len() { return "" }
     let q = tag.byte(start)
     if q == 34 || q == 39 {
@@ -56,7 +132,7 @@ fn attr(tag: str, name: str) -> str {
     let i: u64 = 0
     while i < rest.len() {
         let b = rest.byte(i)
-        if b == 32 || b == 9 || b == 47 {
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 47 {
             end = i
             i = rest.len()
         } else {
@@ -64,6 +140,16 @@ fn attr(tag: str, name: str) -> str {
         }
     }
     decode_entities(rest[0..end].clone())
+}
+
+// True when attribute `name` (lowercase) is present, even with an
+// empty or boolean value (alt="", disabled, ...).
+fn attr_present(tag: str, name: str) -> bool {
+    let lt = lower_ascii(tag)
+    lt.contains(" $name=") || lt.contains("\t$name=") ||
+    lt.contains(" $name ") || lt.contains("\t$name ") ||
+    lt.ends_with(" $name") || lt.ends_with("\t$name") ||
+    lt.ends_with(" $name/")
 }
 
 fn tag_name(tag: str) -> str {
@@ -252,7 +338,7 @@ fn fetch_native(url: str) -> str needs { http.Client } fails { http.ClientError 
 fn fetch_curl(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command([
         "curl", "-sSL", "--max-time", "20", "--max-filesize", "4194304",
-        "-A", "blood-browser/0.1 (Blood; headless)", "--", url.clone(),
+        "-A", "sanguine/0.4 (Blood; headless)", "--", url.clone(),
     ])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -314,7 +400,7 @@ fn fetch_raw_native(url: str) -> str needs { http.Client } fails { http.ClientEr
 fn fetch_raw_curl(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command([
         "curl", "-sSL", "--max-time", "20", "--max-filesize", "4194304",
-        "-A", "sanguine/0.3 (Blood; headless)", "--", url.clone(),
+        "-A", "sanguine/0.4 (Blood; headless)", "--", url.clone(),
     ])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -363,8 +449,565 @@ fn page_json(url: str, html: str) -> str {
     "{\"url\":\"${json_escape(url)}\",\"title\":\"${json_escape(page_title(html))}\",\"description\":\"${json_escape(meta_field(html, "description"))}\",\"og_title\":\"${json_escape(meta_field(html, "og:title"))}\",\"og_description\":\"${json_escape(meta_field(html, "og:description"))}\",\"og_image\":\"${json_escape(meta_field(html, "og:image"))}\",\"html_bytes\":${html.len()},\"links\":[$link_items],\"outline\":[$head_items],\"markdown\":\"${json_escape(md)}\"}"
 }
 
+// ---- v0.4: DOM-lite + CSS selectors ----
+// A lightweight element stack (not a full DOM tree): scanning the HTML
+// once, every open element knows its ancestors, so selector matching
+// (tag, #id, .class, tag.class, [attr], [attr=value], descendant,
+// child >, comma lists) is decided at the open tag. Only matched
+// elements capture text (their own + descendants'), capped per match.
+// Pseudo-classes (:hover, :first-child, ...) and sibling combinators
+// (+, ~) are unsupported and match nothing rather than guessing.
+// Internal records are control-byte delimited strings, Blood-idiomatic
+// for this codebase: \x02 records, \x03 fields, \x04 attrs, \x06 groups.
+
+fn rec_sep() -> str {
+    let s: str = ""
+    s.push_byte(2)
+    s
+}
+
+fn field_sep() -> str {
+    let s: str = ""
+    s.push_byte(3)
+    s
+}
+
+fn attr_sep() -> str {
+    let s: str = ""
+    s.push_byte(4)
+    s
+}
+
+fn group_sep() -> str {
+    let s: str = ""
+    s.push_byte(6)
+    s
+}
+
+fn strip_controls(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 {
+            out.push(" ")
+            i = i + 1
+        } else if b < 128 {
+            out.push_byte(b)
+            i = i + 1
+        } else {
+            // copy one whole UTF-8 char (push_byte is ASCII-only)
+            let n: u64 = if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            let end = if i + n <= s.len() { i + n } else { s.len() }
+            out.push(s[i..end].clone())
+            i = end
+        }
+    }
+    out
+}
+
+fn collapse_ws(s: str) -> str {
+    let out = s.replace("\r", " ")
+    out = out.replace("\n", " ")
+    out = out.replace("\t", " ")
+    while out.contains("  ") {
+        out = out.replace("  ", " ")
+    }
+    out.trim()
+}
+
+fn parse_u64(s: str) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 57 { out = out * 10 + (b - 48).to_u64() }
+        i = i + 1
+    }
+    out
+}
+
+// Truncate to at most max bytes without splitting a UTF-8 char.
+fn safe_truncate(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let end = max
+    while end > 0 && s.byte(end) >= 128 && s.byte(end) <= 191 {
+        end = end - 1
+    }
+    s[0..end].clone()
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) ||
+    (b >= 48 && b <= 57) || b == 45 || b == 95
+}
+
+fn read_ident(s: str, start: u64) -> str {
+    let out: str = ""
+    let i = start
+    while i < s.len() && is_ident_byte(s.byte(i)) {
+        out.push_byte(s.byte(i))
+        i = i + 1
+    }
+    out
+}
+
+// One compound selector -> "tag\x03id\x03classes \x03attrs\x03END"
+// (tag "!" = never matches, e.g. unsupported pseudo-class).
+fn parse_compound(raw: str) -> str {
+    let fs = field_sep()
+    let tag: str = ""
+    let id: str = ""
+    let classes: str = ""
+    let attrs: str = ""
+    let never = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 35 {
+            let ident = read_ident(raw, i + 1)
+            id = ident
+            i = i + 1 + ident.len()
+        } else if b == 46 {
+            let ident = read_ident(raw, i + 1)
+            if ident != "" { classes.push("$ident ") }
+            i = i + 1 + ident.len()
+        } else if b == 91 {
+            let rest = raw[i..raw.len()].clone()
+            let close = try { rest.find("]")? } catch { _ => rest.len() }
+            let inside = if close > 1 { rest[1..close].clone().trim() } else { "" }
+            if inside != "" {
+                let eq = try { inside.find("=")? } catch { _ => inside.len() }
+                let entry: str = ""
+                if eq >= inside.len() {
+                    entry = lower_ascii(inside.trim())
+                } else {
+                    let aname = lower_ascii(inside[0..eq].clone().trim())
+                    let aval = inside[eq + 1..inside.len()].clone().trim()
+                    if aval.len() >= 2 &&
+                        ((aval.byte(0) == 34 && aval.byte(aval.len() - 1) == 34) ||
+                         (aval.byte(0) == 39 && aval.byte(aval.len() - 1) == 39)) {
+                        aval = aval[1..aval.len() - 1].clone()
+                    }
+                    entry = "$aname=$aval"
+                }
+                if attrs != "" { attrs.push(attr_sep()) }
+                attrs.push(entry)
+            }
+            i = i + close + 1
+        } else if b == 58 {
+            never = true
+            let ident = read_ident(raw, i + 1)
+            i = i + 1 + ident.len()
+            if i < raw.len() && raw.byte(i) == 40 {
+                let rest = raw[i..raw.len()].clone()
+                let close = try { rest.find(")")? } catch { _ => rest.len() }
+                i = i + close + 1
+            }
+        } else if b == 42 {
+            if tag == "" { tag = "*" }
+            i = i + 1
+        } else if is_ident_byte(b) {
+            let ident = read_ident(raw, i)
+            if tag == "" { tag = lower_ascii(ident) }
+            i = i + ident.len()
+        } else {
+            i = i + 1
+        }
+    }
+    let tag_field = if never { "!" } else { tag }
+    "$tag_field$fs$id$fs$classes$fs$attrs${fs}END"
+}
+
+fn flush_compound(out: str, cur: str, comb: str) -> str {
+    if cur.trim() == "" { return out.clone() }
+    let rs = rec_sep()
+    let piece = "$comb:${parse_compound(cur.trim())}"
+    if out == "" || out.ends_with(group_sep()) {
+        return "$out$piece"
+    }
+    "$out$rs$piece"
+}
+
+// Selector -> groups (\x06) of compounds (\x02), each compound
+// prefixed with its combinator: D descendant, C child, X unsupported.
+fn parse_selector(sel: str) -> str {
+    let out: str = ""
+    let cur: str = ""
+    let comb: str = "D"
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < sel.len() {
+        let b = sel.byte(i)
+        if b >= 128 {
+            let n: u64 = if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            let end = if i + n <= sel.len() { i + n } else { sel.len() }
+            cur.push(sel[i..end].clone())
+            i = end - 1
+        } else if quote != 0 {
+            cur.push_byte(b)
+            if b == quote { quote = 0 }
+        } else if depth > 0 {
+            cur.push_byte(b)
+            if b == 34 || b == 39 { quote = b }
+            else if b == 91 { depth = depth + 1 }
+            else if b == 93 { depth = depth - 1 }
+        } else if b == 91 {
+            depth = 1
+            cur.push_byte(b)
+        } else if b == 44 {
+            out = flush_compound(out, cur, comb)
+            cur = ""
+            comb = "D"
+            out.push(group_sep())
+        } else if b == 62 {
+            out = flush_compound(out, cur, comb)
+            cur = ""
+            comb = "C"
+        } else if b == 43 || b == 126 {
+            out = flush_compound(out, cur, comb)
+            cur = ""
+            comb = "X"
+        } else if b == 32 || b == 9 {
+            if cur.trim() != "" {
+                out = flush_compound(out, cur, comb)
+                cur = ""
+                comb = "D"
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i = i + 1
+    }
+    flush_compound(out, cur, comb)
+}
+
+fn match_compound(comp: str, tag: str, id: str, class: str, raw: str) -> bool {
+    let f = comp.split(field_sep())
+    if f.len() < 4 { return false }
+    let want_tag = f[0].clone()
+    if want_tag == "!" { return false }
+    if want_tag != "" && want_tag != "*" && want_tag != tag { return false }
+    let want_id = f[1].clone()
+    if want_id != "" && want_id != id { return false }
+    let padded = " ${collapse_ws(class)} "
+    let want_classes = f[2].split(" ")
+    let i: u64 = 0
+    while i < want_classes.len() {
+        let c = want_classes[i].clone()
+        if c != "" && !padded.contains(" $c ") { return false }
+        i = i + 1
+    }
+    let attrs_field = f[3].clone()
+    if attrs_field != "" {
+        let entries = attrs_field.split(attr_sep())
+        i = 0
+        while i < entries.len() {
+            let entry = entries[i].clone()
+            let eq = try { entry.find("=")? } catch { _ => entry.len() }
+            if eq >= entry.len() {
+                if !attr_present(raw, entry) { return false }
+            } else {
+                let aname = entry[0..eq].clone()
+                let aval = entry[eq + 1..entry.len()].clone()
+                if attr(raw, aname) != aval { return false }
+            }
+            i = i + 1
+        }
+    }
+    true
+}
+
+// Ancestor stack entry: tag\x03id\x03class\x03rawtag\x03capture_idx
+fn match_ancestor(comp: str, entry: str) -> bool {
+    let f = entry.split(field_sep())
+    if f.len() < 4 { return false }
+    match_compound(comp, f[0].clone(), f[1].clone(), f[2].clone(), f[3].clone())
+}
+
+fn match_group(group: str, stack: str, tag: str, id: str, class: str, raw: str) -> bool {
+    if group.trim() == "" { return false }
+    let compounds = group.split(rec_sep())
+    let n = compounds.len()
+    if n == 0 { return false }
+    let last = compounds[n - 1].clone()
+    if last.len() < 3 || last.byte(0) == 88 { return false }
+    if !match_compound(last[2..last.len()].clone(), tag, id, class, raw) {
+        return false
+    }
+    let anc_count: u64 = if stack == "" { 0 } else { stack.split(rec_sep()).len() }
+    let pos = anc_count
+    let ci = n - 1
+    while ci > 0 {
+        ci = ci - 1
+        let comb = compounds[ci + 1].byte(0)
+        if comb == 88 { return false }
+        let comp = compounds[ci].clone()
+        let comp_body = comp[2..comp.len()].clone()
+        let entries = stack.split(rec_sep())
+        if comb == 67 {
+            if pos == 0 { return false }
+            let ai = pos - 1
+            if !match_ancestor(comp_body, entries[ai].clone()) { return false }
+            pos = ai
+        } else {
+            let found = false
+            let j = pos
+            while j > 0 && !found {
+                j = j - 1
+                if match_ancestor(comp_body, entries[j].clone()) {
+                    pos = j
+                    found = true
+                }
+            }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+fn is_void_tag(name: str) -> bool {
+    name == "area" || name == "base" || name == "br" || name == "col" ||
+    name == "embed" || name == "hr" || name == "img" || name == "input" ||
+    name == "link" || name == "meta" || name == "param" || name == "source" ||
+    name == "track" || name == "wbr"
+}
+
+fn is_blockish(name: str) -> bool {
+    is_block(name) || name == "li" || name == "h1" || name == "h2" ||
+    name == "h3" || name == "h4" || name == "h5" || name == "h6"
+}
+
+fn stack_top(stack: str) -> str {
+    let last: u64 = 0
+    let seen = false
+    let i: u64 = 0
+    while i < stack.len() {
+        if stack.byte(i) == 2 {
+            last = i
+            seen = true
+        }
+        i = i + 1
+    }
+    if seen { stack[last + 1..stack.len()].clone() } else { stack.clone() }
+}
+
+fn stack_pop(stack: str) -> str {
+    let last: u64 = 0
+    let seen = false
+    let i: u64 = 0
+    while i < stack.len() {
+        if stack.byte(i) == 2 {
+            last = i
+            seen = true
+        }
+        i = i + 1
+    }
+    if seen { stack[0..last].clone() } else { "" }
+}
+
+fn entry_field(entry: str, idx: u64) -> str {
+    let f = entry.split(field_sep())
+    if idx < f.len() { f[idx].clone() } else { "" }
+}
+
+fn capture_count(captures: str) -> u64 {
+    if captures == "" { 0 } else { captures.split(rec_sep()).len() }
+}
+
+// Append a text chunk to one captured match (text capped at 2000 bytes).
+fn append_to_record(captures: str, idx: u64, chunk: str) -> str {
+    let fs = field_sep()
+    let rs = rec_sep()
+    let records = captures.split(rs)
+    let out: str = ""
+    let i: u64 = 0
+    while i < records.len() {
+        let record = records[i].clone()
+        if i == idx {
+            let f = record.split(fs)
+            let text = f[3].clone()
+            if text.len() < 2000 {
+                let add = safe_truncate(chunk, 2000 - text.len())
+                record = "${f[0].clone()}$fs${f[1].clone()}$fs${f[2].clone()}$fs$text$add$fs${f[4].clone()}$fs${f[5].clone()}$fs${f[6].clone()}${fs}END"
+            }
+        }
+        if i > 0 { out.push(rs) }
+        out.push(record)
+        i = i + 1
+    }
+    out
+}
+
+// Append text to every currently-open matched element.
+fn append_capture_text(captures: str, stack: str, chunk: str) -> str {
+    if captures == "" || stack == "" || chunk == "" { return captures.clone() }
+    let entries = stack.split(rec_sep())
+    let out = captures.clone()
+    let i: u64 = 0
+    while i < entries.len() {
+        let cap = entry_field(entries[i].clone(), 4)
+        if cap != "" && cap != "-1" {
+            out = append_to_record(out, parse_u64(cap), chunk)
+        }
+        i = i + 1
+    }
+    out
+}
+
+// Scan HTML once; return matched elements as delimited records:
+// tag\x03id\x03class\x03text\x03href\x03src\x03alt\x03END (max 500).
+fn query_matches(html: str, url: str, selector: str) -> str {
+    let fs = field_sep()
+    let rs = rec_sep()
+    let parsed = parse_selector(selector)
+    if parsed.trim() == "" { return "" }
+    let groups = parsed.split(group_sep())
+    let captures: str = ""
+    let stack: str = ""
+    let skip_tag: str = ""
+    let base_url = url.clone()
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        if html.byte(i) == 60 {
+            if i + 3 < n && html[i..i + 4] == "<!--" {
+                let rest = html[i..n].clone()
+                let end = try { rest.find("-->")? } catch { _ => rest.len() }
+                i = i + end + 3
+            } else {
+                let rest = html[i..n].clone()
+                let gt = try { rest.find(">")? } catch { _ => rest.len() }
+                let tag = if gt > 1 { rest[1..gt].clone() } else { "" }
+                let closing = tag.len() > 0 && tag.byte(0) == 47
+                let name = tag_name(tag)
+                if name == "" {
+                    // doctype / processing instruction: ignore
+                } else if skip_tag != "" && !(closing && name == skip_tag) {
+                    // inside script/style/...: inner tags are not elements
+                } else if closing {
+                    if name == skip_tag { skip_tag = "" }
+                    let popped = false
+                    while stack != "" && !popped {
+                        let top_tag = entry_field(stack_top(stack), 0)
+                        stack = stack_pop(stack)
+                        if top_tag == name { popped = true }
+                    }
+                    if is_blockish(name) {
+                        captures = append_capture_text(captures, stack, " ")
+                    }
+                } else {
+                    if name == "base" {
+                        let bh = attr(tag, "href")
+                        if bh != "" { base_url = resolve_link(bh, url) }
+                    }
+                    // implied close: <li>a<li>b, <p>a<p>b, ...
+                    if (name == "li" || name == "p" || name == "td" || name == "th" ||
+                        name == "tr" || name == "option" || name == "dt" || name == "dd") &&
+                        stack != "" && entry_field(stack_top(stack), 0) == name {
+                        stack = stack_pop(stack)
+                    }
+                    if is_blockish(name) {
+                        captures = append_capture_text(captures, stack, " ")
+                    }
+                    let raw = strip_controls(tag)
+                    let id = strip_controls(attr(tag, "id"))
+                    let class = collapse_ws(strip_controls(attr(tag, "class")))
+                    let matched = false
+                    let g: u64 = 0
+                    while g < groups.len() && !matched {
+                        if match_group(groups[g].clone(), stack, name, id, class, raw) {
+                            matched = true
+                        }
+                        g = g + 1
+                    }
+                    let cap_idx: str = "-1"
+                    if matched && capture_count(captures) < 500 {
+                        cap_idx = "${capture_count(captures)}"
+                        let href_raw = attr(tag, "href")
+                        let src_raw = attr(tag, "src")
+                        let href = if href_raw == "" { "" } else { resolve_link(href_raw, base_url) }
+                        let src = if src_raw == "" { "" } else { resolve_link(src_raw, base_url) }
+                        let alt = strip_controls(attr(tag, "alt"))
+                        let record = "$name$fs$id$fs$class$fs$fs$href$fs$src$fs$alt${fs}END"
+                        if captures != "" { captures.push(rs) }
+                        captures.push(record)
+                    }
+                    let self_closing = tag.trim().ends_with("/")
+                    if !is_void_tag(name) && !self_closing {
+                        let entry = "$name$fs$id$fs$class$fs$raw$fs$cap_idx"
+                        if stack != "" { stack.push(rs) }
+                        stack.push(entry)
+                        if name == "script" || name == "style" || name == "noscript" ||
+                           name == "svg" || name == "template" {
+                            skip_tag = name
+                        }
+                    }
+                }
+                i = i + gt + 1
+            }
+        } else {
+            let rest = html[i..n].clone()
+            let lt = try { rest.find("<")? } catch { _ => rest.len() }
+            let chunk = strip_controls(clean_text(rest[0..lt].clone()))
+            if chunk.trim() != "" || chunk != "" {
+                captures = append_capture_text(captures, stack, chunk)
+            }
+            i = i + lt
+        }
+    }
+    captures
+}
+
+fn query_text(url: str, html: str, selector: str) -> str {
+    let captures = query_matches(html, url, selector)
+    let count = capture_count(captures)
+    let out = "$count match(es) for \"$selector\" — $url\n"
+    if captures == "" { return out }
+    let records = captures.split(rec_sep())
+    let i: u64 = 0
+    while i < records.len() {
+        let f = records[i].split(field_sep())
+        let label = f[0].clone()
+        if f[1] != "" { label.push("#${f[1].clone()}") }
+        let class = collapse_ws(f[2].clone())
+        if class != "" {
+            label.push(".${class.replace(" ", ".")}")
+        }
+        out.push("- <$label> ${collapse_ws(f[3].clone())}")
+        if f[4] != "" { out.push(" [${f[4].clone()}]") }
+        if f[5] != "" { out.push(" [${f[5].clone()}]") }
+        out.push("\n")
+        i = i + 1
+    }
+    out
+}
+
+fn query_json(url: str, html: str, selector: str) -> str {
+    let captures = query_matches(html, url, selector)
+    let count = capture_count(captures)
+    let items: str = ""
+    if captures != "" {
+        let records = captures.split(rec_sep())
+        let i: u64 = 0
+        while i < records.len() {
+            let f = records[i].split(field_sep())
+            if i > 0 { items.push(",") }
+            items.push("{\"tag\":\"${json_escape(f[0].clone())}\",\"id\":\"${json_escape(f[1].clone())}\",\"class\":\"${json_escape(collapse_ws(f[2].clone()))}\",\"text\":\"${json_escape(collapse_ws(f[3].clone()))}\"")
+            if f[4] != "" { items.push(",\"href\":\"${json_escape(f[4].clone())}\"") }
+            if f[5] != "" { items.push(",\"src\":\"${json_escape(f[5].clone())}\"") }
+            if f[6] != "" { items.push(",\"alt\":\"${json_escape(f[6].clone())}\"") }
+            items.push("}")
+            i = i + 1
+        }
+    }
+    "{\"url\":\"${json_escape(url)}\",\"selector\":\"${json_escape(selector)}\",\"count\":$count,\"matches\":[$items]}"
+}
+
 // ---- MCP server (stdio JSON-RPC), native Blood ----
-// Tools: fetch(url)->markdown, links(url), outline(url).
+// Tools: fetch(url)->markdown, links(url), outline(url), meta(url),
+// query(url, selector)->JSON matches (DOM-lite).
 // Manual JSON field extraction + escaping (no DOM); Blood core above
 // does all fetching/parsing/rendering.
 
@@ -495,7 +1138,7 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
     if method == "initialize" {
         let pv = json_field_str(line, "protocolVersion")
         let ver = if pv == "" { "2024-11-05" } else { pv }
-        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.3.0\"}}}"
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.4.0\"}}}"
     }
     if method == "notifications/initialized" || method == "notifications/cancelled" {
         return ""
@@ -505,7 +1148,7 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
     }
     if method == "tools/list" {
         let tool = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"}},\"required\":[\"url\"]}"
-        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"fetch\",\"description\":\"Fetch a URL and return clean Markdown (Blood headless browser core)\",\"inputSchema\":$tool},{\"name\":\"links\",\"description\":\"Fetch a URL and list its outgoing http(s) links\",\"inputSchema\":$tool},{\"name\":\"outline\",\"description\":\"Fetch a URL and return its heading outline\",\"inputSchema\":$tool},{\"name\":\"meta\",\"description\":\"Fetch a URL and return title/description/OpenGraph metadata as JSON\",\"inputSchema\":$tool}]}}"
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"fetch\",\"description\":\"Fetch a URL and return clean Markdown (Blood headless browser core)\",\"inputSchema\":$tool},{\"name\":\"links\",\"description\":\"Fetch a URL and list its outgoing http(s) links\",\"inputSchema\":$tool},{\"name\":\"outline\",\"description\":\"Fetch a URL and return its heading outline\",\"inputSchema\":$tool},{\"name\":\"meta\",\"description\":\"Fetch a URL and return title/description/OpenGraph metadata as JSON\",\"inputSchema\":$tool},{\"name\":\"query\",\"description\":\"Fetch a URL and return elements matching a CSS selector as JSON (DOM-lite: tag, #id, .class, tag.class, [attr], [attr=value], descendant, child >, comma lists; no pseudo-classes)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"},\"selector\":{\"type\":\"string\",\"description\":\"CSS selector, e.g. div p.intro\"}},\"required\":[\"url\",\"selector\"]}}]}}"
     }
     if method == "tools/call" {
         let name = json_field_str(line, "name")
@@ -513,10 +1156,17 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
         if url == "" {
             return mcp_error(id, "-32602", "missing required argument: url")
         }
-        if name != "fetch" && name != "links" && name != "outline" && name != "meta" {
+        if name != "fetch" && name != "links" && name != "outline" && name != "meta" && name != "query" {
             return mcp_error(id, "-32602", "unknown tool: $name")
         }
-        let text = if name == "meta" {
+        let selector = json_field_str(line, "selector")
+        if name == "query" && selector == "" {
+            return mcp_error(id, "-32602", "missing required argument: selector")
+        }
+        let text = if name == "query" {
+            let html = fetch_raw(url)?
+            query_json(url, html, selector)
+        } else if name == "meta" {
             let html = fetch_raw(url)?
             page_json(url, html)
         } else {
@@ -557,15 +1207,58 @@ fn mcp_loop() needs { http.Client, std.sys.Process, std.sys.Stdio } fails { std.
 pub fn main() fails { std.sys.IoError, std.Malformed } {
     provide { http.Client.Host } {
         let args = std.os.args()
+        let query_mode = false
+        if args.len() >= 1 && args[0] == "query" { query_mode = true }
+        if args.len() >= 2 && args[0] == "--json" && args[1] == "query" { query_mode = true }
+        let scan: u64 = 0
+        while scan < args.len() {
+            if args[scan] == "--query" { query_mode = true }
+            scan = scan + 1
+        }
         if args.len() < 1 {
-            std.sys.Stdio.eprintln("usage: sanguine [--json] <url> [url...] | sanguine mcp | sanguine --version")
+            std.sys.Stdio.eprintln("usage: sanguine [--json] <url> [url...] | sanguine query [--json] <url> \"<selector>\" | sanguine mcp | sanguine --version")
             std.sys.Stdio.eprintln("example: sanguine https://example.com/")
+            std.sys.Stdio.eprintln("example: sanguine query https://example.com/ \"h1\"")
         } else if args[0] == "mcp" {
             mcp_loop()?
         } else if args[0] == "--version" || args[0] == "-V" {
-            std.sys.Stdio.write_out("sanguine 0.3.0\n")?
+            std.sys.Stdio.write_out("sanguine 0.4.0\n")?
         } else if args[0] == "--help" || args[0] == "-h" {
-            std.sys.Stdio.write_out("sanguine 0.3.0 — headless browser for AI agents, written in Blood\nusage: sanguine [--json] <url> [url...] | sanguine mcp | sanguine --version\n")?
+            std.sys.Stdio.write_out("sanguine 0.4.0 — headless browser for AI agents, written in Blood\nusage: sanguine [--json] <url> [url...]\n       sanguine query [--json] <url> \"<selector>\"   (DOM-lite CSS selectors)\n       sanguine --query \"<selector>\" [--json] <url>\n       sanguine mcp | sanguine --version\nselectors: tag, #id, .class, tag.class, [attr], [attr=value], descendant (div p), child (div > p), comma lists\n")?
+        } else if query_mode {
+            let q_json = false
+            let q_url: str = ""
+            let q_selector: str = ""
+            let qi: u64 = 0
+            while qi < args.len() {
+                let a = args[qi].clone()
+                if a == "--json" {
+                    q_json = true
+                } else if a == "query" && q_url == "" && q_selector == "" {
+                    // subcommand word: skip
+                } else if a == "--query" {
+                    if qi + 1 < args.len() {
+                        q_selector = args[qi + 1].clone()
+                        qi = qi + 1
+                    }
+                } else if q_url == "" {
+                    q_url = a
+                } else if q_selector == "" {
+                    q_selector = a
+                }
+                qi = qi + 1
+            }
+            if q_url == "" || q_selector == "" {
+                std.sys.Stdio.eprintln("usage: sanguine query [--json] <url> \"<selector>\"")
+            } else {
+                let html = fetch_raw(q_url)?
+                if q_json {
+                    std.sys.Stdio.write_out(query_json(q_url, html, q_selector))?
+                    std.sys.Stdio.write_out("\n")?
+                } else {
+                    std.sys.Stdio.write_out(query_text(q_url, html, q_selector))?
+                }
+            }
         } else {
             let json_mode = args[0] == "--json"
             let start: u64 = if json_mode { 1 } else { 0 }
@@ -630,4 +1323,53 @@ test "v0.3 meta, base href, dotdot, json" {
     assert js.contains("\"title\":\"T\"")
     assert js.contains("\"og_title\":\"OG T\"")
     assert js.contains("\"links\":[\"https://cdn.example/app/page.html\"]")
+}
+
+test "v0.4 DOM-lite selectors" {
+    let html = "<html><body><div id=\"main\" class=\"wrap lead\"><p class=\"intro\">First <b>bold</b> para</p><p data-kind=\"note\">Second</p><span class=\"intro\">Span text</span><a href=\"/next\" rel=\"next\">Next</a><img alt=\"cat\" src=\"cat.png\"></div><p class=\"intro\">Outside</p><ul><li>One<li>Two</ul><script>var x = \"<p>fake</p>\";</script></body></html>"
+    let url = "https://test.example/page.html"
+    // tag
+    let by_tag = query_text(url, html, "p")
+    assert by_tag.contains("3 match(es)")
+    assert by_tag.contains("First bold para")
+    assert !by_tag.contains("fake")
+    // #id
+    let by_id = query_text(url, html, "#main")
+    assert by_id.contains("1 match(es)")
+    assert by_id.contains("<div#main.wrap.lead>")
+    // .class and tag.class
+    assert query_text(url, html, ".intro").contains("3 match(es)")
+    let tag_class = query_text(url, html, "p.intro")
+    assert tag_class.contains("2 match(es)")
+    assert tag_class.contains("Outside")
+    // descendant vs child
+    assert query_text(url, html, "div p").contains("2 match(es)")
+    assert query_text(url, html, "div > p").contains("2 match(es)")
+    assert query_text(url, html, "body > p").contains("1 match(es)")
+    assert query_text(url, html, "#main .intro").contains("2 match(es)")
+    // attribute selectors
+    assert query_text(url, html, "[data-kind]").contains("Second")
+    assert query_text(url, html, "[data-kind=note]").contains("1 match(es)")
+    assert query_text(url, html, "a[rel='next']").contains("https://test.example/next")
+    // comma list, implied </li>, no match, unsupported pseudo
+    assert query_text(url, html, "span, img").contains("2 match(es)")
+    let items = query_text(url, html, "li")
+    assert items.contains("2 match(es)")
+    assert items.contains("One")
+    assert items.contains("Two")
+    assert query_text(url, html, ".missing").contains("0 match(es)")
+    assert query_text(url, html, "p:first-child").contains("0 match(es)")
+    // JSON shape: tag/id/class/text/href/src/alt
+    let js = query_json(url, html, "a, img")
+    assert js.contains("\"count\":2")
+    assert js.contains("\"tag\":\"a\"")
+    assert js.contains("\"href\":\"https://test.example/next\"")
+    assert js.contains("\"src\":\"https://test.example/cat.png\"")
+    assert js.contains("\"alt\":\"cat\"")
+    let utf = query_text(url, "<div title=\"café — naïve\"><p>héllo wörld ✓</p></div>", "div p")
+    assert utf.contains("héllo wörld")
+    assert query_text(url, "<p title=\"café\">x</p>", "[title=café]").contains("1 match(es)")
+    let js_id = query_json(url, html, "#main")
+    assert js_id.contains("\"id\":\"main\"")
+    assert js_id.contains("\"class\":\"wrap lead\"")
 }

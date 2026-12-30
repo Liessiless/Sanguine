@@ -10,7 +10,7 @@ language built for AI agents — go as a browser core?
 
 ![Sanguine demo — how to connect it to your AI](docs/demo.gif)
 
-## What it does today (v0.3)
+## What it does today (v0.4)
 
 ```sh
 sanguine https://example.com/
@@ -21,7 +21,8 @@ sanguine https://example.com/
   On proxy-only networks it falls back to `curl` for transport only —
   clearly labelled in the output — because Blood's client has no
   HTTP-proxy (CONNECT) support yet. Parsing/rendering is always Blood.
-- **Parses** HTML with a hand-written tokenizer (no DOM): title,
+- **Parses** HTML with a hand-written tokenizer + DOM-lite element
+  stack: title,
   headings, paragraphs, links, lists, images (alt + src), tables,
   blockquotes; strips scripts/styles/nav noise; decodes entities.
 - **Renders** clean Markdown an agent (or human) can read directly,
@@ -30,6 +31,8 @@ sanguine https://example.com/
   links, outline, markdown), meta/OG extraction, batch URLs
   (`sanguine url1 url2`, `--json` emits a JSON array), `<base href>`
   support, and `./` / `../` relative-URL normalisation.
+- **v0.4 DOM-lite:** CSS selector queries over a lightweight element
+  stack (see below), in the CLI and as an MCP `query` tool.
 
 Output looks like:
 
@@ -49,6 +52,31 @@ This domain is for use in illustrative examples in documents...
 ```
 
 
+## DOM-lite queries (v0.4)
+
+Ask for specific elements instead of the whole page:
+
+```sh
+sanguine query https://en.wikipedia.org/wiki/Headless_browser "h1"
+# 1 match(es) for "h1" — https://en.wikipedia.org/wiki/Headless_browser
+# - <h1#firstHeading.firstHeading.mw-first-heading> Headless browser
+
+sanguine query --json https://example.com/ "body > p"
+# {"url":"https://example.com/","selector":"body > p","count":1,
+#  "matches":[{"tag":"p","id":"","class":"","text":"This domain is ..."}]}
+
+sanguine --query ".mw-parser-output p" https://en.wikipedia.org/wiki/Headless_browser
+```
+
+Supported selectors: `tag`, `#id`, `.class`, `tag.class`, `*`,
+`[attr]`, `[attr=value]` (quotes optional), descendant (`div p`),
+child (`div > p`), and comma lists (`h1, h2`). Each match reports
+tag, id, class, text (own + descendants', whitespace-collapsed,
+capped at 2000 bytes per match, max 500 matches), and resolved
+`href`/`src`/`alt` when present. Pseudo-classes (`:first-child`,
+`:hover`, ...) and sibling combinators (`+`, `~`) are **not**
+supported — they match nothing rather than guessing.
+
 ## MCP server (agents plug it in)
 
 Sanguine speaks MCP over stdio — native Blood, no wrapper:
@@ -58,8 +86,9 @@ sanguine mcp
 ```
 
 Tools: `fetch(url)` → clean Markdown, `links(url)` → outgoing links,
-`outline(url)` → heading outline, `meta(url)` → title/description/OG as JSON. Proper `initialize` / `tools/list` /
-`tools/call` JSON-RPC handling.
+`outline(url)` → heading outline, `meta(url)` → title/description/OG
+as JSON, `query(url, selector)` → DOM-lite selector matches as JSON.
+Proper `initialize` / `tools/list` / `tools/call` JSON-RPC handling.
 
 Add it to any MCP client:
 
@@ -88,12 +117,14 @@ Sanguine is a **prototype core**, not yet an Obscura replacement:
 - ❌ No JavaScript execution (JS-rendered pages come back mostly empty)
 - ❌ No CSS layout / rendering / screenshots
 - ❌ No clicking, forms, cookies, or sessions
+- ⚠️ DOM-lite is a selector stack, not a full DOM: no pseudo-classes,
+  sibling combinators, or live tree mutation
 - ⚠️ Blood itself is early pre-alpha; its TLS stack is unaudited and
   the language has no backward-compatibility guarantee before 1.0
 - ⚠️ Native fetch needs a direct network (no proxy support upstream yet)
 
 What it *is*: a small, fast, dependency-light fetch → parse → Markdown
-pipeline in ~260 lines of Blood, with tests, that an agent can shell out to.
+pipeline in ~1,400 lines of Blood, with tests, that an agent can shell out to.
 
 ## Install / run
 
@@ -117,7 +148,7 @@ blood run -- https://example.com/
 | 0.1 ✅ | Fetch + HTML tokenizer + Markdown | this release |
 | 0.2 ✅ | Robustness | relative-URL resolution done; charset decoding + disk cache still to come |
 | 0.3 ✅ | Agent interface | MCP server (`fetch`, `links`, `outline`, `meta`), `--json`, batch URLs, meta/OG, `<base>` done; rate limiting, robots.txt respect still to come |
-| 0.4 | DOM-lite | real tree parser, CSS selectors, `querySelector`-style extraction API |
+| 0.4 ✅ | DOM-lite | element-stack parser, CSS selectors (tag/#id/.class/[attr]/descendant/child/comma), CLI `query` + MCP `query` tool; pseudo-classes/siblings still to come |
 | 0.5 | CSS-lite | cascade subset for visibility (`display:none`, hidden) so extraction matches what humans see |
 | 1.0 | JS engine | the boss fight: embed/port a JS engine (e.g. QuickJS-class) via Blood FFI/WASM, `document`/`window` shims, fetch/XHR, timers — unlocks JS-rendered pages |
 | 1.1 | Interaction | clicking, forms, cookies/sessions, screenshots (layout + paint), CDP-compatible endpoint for Puppeteer/Playwright |

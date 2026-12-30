@@ -1,7 +1,7 @@
 # Roadmap to Obscura parity
 
 Obscura = JS execution + CSS layout + screenshots + clicking + MCP/CDP,
-in Rust, ~50ms page loads. Sanguine today = fetch + parse + Markdown.
+in Rust, ~50ms page loads. Sanguine today = fetch + parse + Markdown + DOM-lite selector queries.
 
 Phases (each independently useful):
 
@@ -10,7 +10,11 @@ Phases (each independently useful):
 2. **0.3 MCP server** — expose `fetch`/`links`/`outline` as MCP tools so
    agents (Claude Code etc.) can use it like Obscura. This is the
    highest-value step: it makes the prototype *usable* by agents.
-3. **0.4 DOM-lite + selectors** — tree parser, CSS selector queries.
+3. **0.4 DOM-lite + selectors** ✅ — element-stack parser, CSS
+   selectors (tag/#id/.class/[attr]/descendant/child/comma), CLI
+   `query` + MCP `query(url, selector)`. Pseudo-classes and sibling
+   combinators still pending. Charset decoding, disk cache, rate
+   limiting and robots.txt respect (from 0.2/0.3) also still pending.
 4. **0.5 CSS visibility** — skip `display:none`/hidden content.
 5. **1.0 JS engine** — embed a small JS engine via FFI/WASM + DOM shims.
    Weeks+; unlocks SPA/JS-rendered pages. The real parity gate.
