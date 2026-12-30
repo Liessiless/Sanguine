@@ -8,6 +8,8 @@ language built for AI agents — go as a browser core?
 
 > A Liessiless creation
 
+![Sanguine demo — how to connect it to your AI](docs/demo.gif)
+
 ## What it does today (v0.2)
 
 ```sh
