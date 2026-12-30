@@ -8,7 +8,7 @@ language built for AI agents — go as a browser core?
 
 > A Liessiless creation
 
-## What it does today (v0.1)
+## What it does today (v0.2)
 
 ```sh
 blood-browser https://example.com/
@@ -41,6 +41,39 @@ Source: https://example.com/
 This domain is for use in illustrative examples in documents...
 [More information...](https://www.iana.org/domains/example)
 ```
+
+
+## MCP server (agents plug it in)
+
+Blood Browser speaks MCP over stdio — native Blood, no wrapper:
+
+```sh
+blood-browser mcp
+```
+
+Tools: `fetch(url)` → clean Markdown, `links(url)` → outgoing links,
+`outline(url)` → heading outline. Proper `initialize` / `tools/list` /
+`tools/call` JSON-RPC handling.
+
+Add it to any MCP client:
+
+```json
+{
+  "mcpServers": {
+    "blood-browser": {
+      "command": "blood-browser",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+(Use the full path to the built binary if it is not on your `PATH`:
+`blood build -o blood-browser`, then point `command` at `./blood-browser`.)
+
+Verified live transcript: [examples/mcp-transcript.jsonl](examples/mcp-transcript.jsonl)
+(initialize → tools/list → fetch/links/outline against example.com and
+Wikipedia, plus an unknown-tool error).
 
 ## Honest limits (read this)
 
@@ -77,7 +110,7 @@ blood run -- https://example.com/
 |---|---|---|
 | 0.1 ✅ | Fetch + HTML tokenizer + Markdown | this release |
 | 0.2 | Robustness | charset decoding, relative-URL resolution, `<base>`, meta/OG extraction, JSON output mode, batch URLs, disk cache |
-| 0.3 | Agent interface | MCP server (`fetch`, `links`, `outline` tools), `--json`, structured errors, rate limiting, robots.txt respect |
+| 0.3 ✅ | Agent interface | MCP server (`fetch`, `links`, `outline` tools) done; `--json`, rate limiting, robots.txt respect still to come |
 | 0.4 | DOM-lite | real tree parser, CSS selectors, `querySelector`-style extraction API |
 | 0.5 | CSS-lite | cascade subset for visibility (`display:none`, hidden) so extraction matches what humans see |
 | 1.0 | JS engine | the boss fight: embed/port a JS engine (e.g. QuickJS-class) via Blood FFI/WASM, `document`/`window` shims, fetch/XHR, timers — unlocks JS-rendered pages |
