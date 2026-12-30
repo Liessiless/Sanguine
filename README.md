@@ -10,7 +10,7 @@ language built for AI agents — go as a browser core?
 
 ![Sanguine demo — how to connect it to your AI](docs/demo.gif)
 
-## What it does today (v0.2)
+## What it does today (v0.3)
 
 ```sh
 sanguine https://example.com/
@@ -26,6 +26,10 @@ sanguine https://example.com/
   blockquotes; strips scripts/styles/nav noise; decodes entities.
 - **Renders** clean Markdown an agent (or human) can read directly,
   with a one-line telemetry header (status, HTML size, transport).
+- **v0.3:** `--json` output (url, title, description, OpenGraph fields,
+  links, outline, markdown), meta/OG extraction, batch URLs
+  (`sanguine url1 url2`, `--json` emits a JSON array), `<base href>`
+  support, and `./` / `../` relative-URL normalisation.
 
 Output looks like:
 
@@ -54,7 +58,7 @@ sanguine mcp
 ```
 
 Tools: `fetch(url)` → clean Markdown, `links(url)` → outgoing links,
-`outline(url)` → heading outline. Proper `initialize` / `tools/list` /
+`outline(url)` → heading outline, `meta(url)` → title/description/OG as JSON. Proper `initialize` / `tools/list` /
 `tools/call` JSON-RPC handling.
 
 Add it to any MCP client:
@@ -111,8 +115,8 @@ blood run -- https://example.com/
 | Phase | Goal | Notes |
 |---|---|---|
 | 0.1 ✅ | Fetch + HTML tokenizer + Markdown | this release |
-| 0.2 | Robustness | charset decoding, relative-URL resolution, `<base>`, meta/OG extraction, JSON output mode, batch URLs, disk cache |
-| 0.3 ✅ | Agent interface | MCP server (`fetch`, `links`, `outline` tools) done; `--json`, rate limiting, robots.txt respect still to come |
+| 0.2 ✅ | Robustness | relative-URL resolution done; charset decoding + disk cache still to come |
+| 0.3 ✅ | Agent interface | MCP server (`fetch`, `links`, `outline`, `meta`), `--json`, batch URLs, meta/OG, `<base>` done; rate limiting, robots.txt respect still to come |
 | 0.4 | DOM-lite | real tree parser, CSS selectors, `querySelector`-style extraction API |
 | 0.5 | CSS-lite | cascade subset for visibility (`display:none`, hidden) so extraction matches what humans see |
 | 1.0 | JS engine | the boss fight: embed/port a JS engine (e.g. QuickJS-class) via Blood FFI/WASM, `document`/`window` shims, fetch/XHR, timers — unlocks JS-rendered pages |

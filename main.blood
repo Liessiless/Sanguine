@@ -35,8 +35,8 @@ fn clean_text(s: str) -> str {
 // Handles double-quoted, single-quoted and unquoted values; tries
 // lower/Capitalized/UPPER spellings (byte-slicing a tag could split UTF-8).
 fn attr(tag: str, name: str) -> str {
-    let cap = if name == "href" { "Href" } else if name == "alt" { "Alt" } else { "Src" }
-    let up = if name == "href" { "HREF" } else if name == "alt" { "ALT" } else { "SRC" }
+    let cap = if name == "href" { "Href" } else if name == "alt" { "Alt" } else if name == "content" { "Content" } else if name == "name" { "Name" } else if name == "property" { "Property" } else { "Src" }
+    let up = if name == "href" { "HREF" } else if name == "alt" { "ALT" } else if name == "content" { "CONTENT" } else if name == "name" { "NAME" } else if name == "property" { "PROPERTY" } else { "SRC" }
     let needle = "$name="
     let at = try { tag.find(needle)? } catch { _ =>
         try { tag.find("$cap=")? } catch { _ =>
@@ -108,7 +108,21 @@ fn resolve_link(href: str, base: str) -> str {
         i = i + 1
     }
     let dir = base[0..last + 1].clone()
-    "$dir$href"
+    let rel = href.clone()
+    while rel.starts_with("./") { rel = rel[2..rel.len()].clone() }
+    while rel.starts_with("../") {
+        rel = rel[3..rel.len()].clone()
+        // trim last path segment of dir (keep scheme://host/)
+        let trimmed = dir[0..dir.len() - 1].clone()
+        let prev: u64 = 0
+        let j: u64 = 0
+        while j < trimmed.len() {
+            if trimmed.byte(j) == 47 { prev = j }
+            j = j + 1
+        }
+        if prev + 1 > origin.len() { dir = trimmed[0..prev + 1].clone() }
+    }
+    "$dir$rel"
 }
 
 pub fn render(html: str, url: str) -> str {
@@ -117,6 +131,7 @@ pub fn render(html: str, url: str) -> str {
     let in_title = false
     let skip_tag: str = ""
     let pending_link: str = ""
+    let base_url = url.clone()
     let n = html.len()
     let i: u64 = 0
     while i < n {
@@ -136,6 +151,9 @@ pub fn render(html: str, url: str) -> str {
                     if closing && name == skip_tag { skip_tag = "" }
                 } else if name == "script" || name == "style" || name == "noscript" || name == "svg" {
                     if !closing { skip_tag = name }
+                } else if name == "base" && !closing {
+                    let bh = attr(tag, "href")
+                    if bh != "" { base_url = resolve_link(bh, url) }
                 } else if name == "title" {
                     in_title = !closing
                 } else if name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" {
@@ -160,13 +178,13 @@ pub fn render(html: str, url: str) -> str {
                     } else {
                         let href = attr(tag, "href")
                         if href != "" && !href.starts_with("#") && !href.starts_with("javascript:") {
-                            pending_link = resolve_link(href, url)
+                            pending_link = resolve_link(href, base_url)
                             out.push("[")
                         }
                     }
                 } else if name == "img" && !closing {
                     let alt = attr(tag, "alt")
-                    let src = resolve_link(attr(tag, "src"), url)
+                    let src = resolve_link(attr(tag, "src"), base_url)
                     if alt != "" || src != "" {
                         out.push("\n\n![$alt]($src)\n\n")
                     }
@@ -254,6 +272,95 @@ fn fetch(url: str) -> str needs { http.Client, std.sys.Process } fails { std.sys
     } catch {
         _ => fetch_curl(url)?,
     }
+}
+
+
+// ---- v0.3: meta/OG extraction, JSON output, batch URLs ----
+
+// Content of <meta name="key" content="..."> or property="key", "" if absent.
+fn meta_field(html: str, key: str) -> str {
+    let i: u64 = 0
+    while i < html.len() {
+        let rest = html[i..html.len()].clone()
+        let at = try { rest.find("<meta")? } catch { _ => return "" }
+        let tag_rest = rest[at..rest.len()].clone()
+        let gt = try { tag_rest.find(">")? } catch { _ => return "" }
+        let tag = tag_rest[1..gt].clone()
+        if attr(tag, "name") == key || attr(tag, "property") == key {
+            return clean_text(attr(tag, "content")).trim()
+        }
+        i = i + at + gt + 1
+    }
+    ""
+}
+
+fn page_title(html: str) -> str {
+    let at = try { html.find("<title")? } catch { _ => return "" }
+    let rest = html[at..html.len()].clone()
+    let gt = try { rest.find(">")? } catch { _ => return "" }
+    let body = rest[gt + 1..rest.len()].clone()
+    let end = try { body.find("</title")? } catch { _ => body.len() }
+    clean_text(body[0..end].clone()).trim()
+}
+
+fn fetch_raw_native(url: str) -> str needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: 20000 })
+        .with_max_response_bytes(4 * 1024 * 1024)
+    let resp = http.execute_with_redirects(req, http.RedirectConfig {})?
+    resp.text()?
+}
+
+fn fetch_raw_curl(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command([
+        "curl", "-sSL", "--max-time", "20", "--max-filesize", "4194304",
+        "-A", "sanguine/0.3 (Blood; headless)", "--", url.clone(),
+    ])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 25000000000u64
+    let out = std.sys.Process.run_status(cmd)?
+    out.stdout
+}
+
+fn fetch_raw(url: str) -> str needs { http.Client, std.sys.Process } fails { std.sys.IoError } {
+    try { fetch_raw_native(url)? } catch { _ => fetch_raw_curl(url)? }
+}
+
+// One page as a JSON object: url, title, description, og fields,
+// markdown, links[], outline[]. Built with json_escape (below, hoisted
+// by Blood's namespace resolution).
+fn page_json(url: str, html: str) -> str {
+    let md = render(html, url)
+    let links = extract_links(md)
+    let link_items: str = ""
+    let first = true
+    let lines = links.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("- ") {
+            if !first { link_items.push(",") }
+            first = false
+            link_items.push("\"${json_escape(line[2..line.len()].clone())}\"")
+        }
+        i = i + 1
+    }
+    let outline = extract_outline(md)
+    let head_items: str = ""
+    first = true
+    let hlines = outline.split("\n")
+    i = 0
+    while i < hlines.len() {
+        let line = hlines[i].clone()
+        if line.starts_with("#") {
+            if !first { head_items.push(",") }
+            first = false
+            head_items.push("\"${json_escape(line)}\"")
+        }
+        i = i + 1
+    }
+    "{\"url\":\"${json_escape(url)}\",\"title\":\"${json_escape(page_title(html))}\",\"description\":\"${json_escape(meta_field(html, "description"))}\",\"og_title\":\"${json_escape(meta_field(html, "og:title"))}\",\"og_description\":\"${json_escape(meta_field(html, "og:description"))}\",\"og_image\":\"${json_escape(meta_field(html, "og:image"))}\",\"html_bytes\":${html.len()},\"links\":[$link_items],\"outline\":[$head_items],\"markdown\":\"${json_escape(md)}\"}"
 }
 
 // ---- MCP server (stdio JSON-RPC), native Blood ----
@@ -388,7 +495,7 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
     if method == "initialize" {
         let pv = json_field_str(line, "protocolVersion")
         let ver = if pv == "" { "2024-11-05" } else { pv }
-        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"blood-browser\",\"version\":\"0.2.0\"}}}"
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.3.0\"}}}"
     }
     if method == "notifications/initialized" || method == "notifications/cancelled" {
         return ""
@@ -398,7 +505,7 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
     }
     if method == "tools/list" {
         let tool = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"}},\"required\":[\"url\"]}"
-        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"fetch\",\"description\":\"Fetch a URL and return clean Markdown (Blood headless browser core)\",\"inputSchema\":$tool},{\"name\":\"links\",\"description\":\"Fetch a URL and list its outgoing http(s) links\",\"inputSchema\":$tool},{\"name\":\"outline\",\"description\":\"Fetch a URL and return its heading outline\",\"inputSchema\":$tool}]}}"
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"fetch\",\"description\":\"Fetch a URL and return clean Markdown (Blood headless browser core)\",\"inputSchema\":$tool},{\"name\":\"links\",\"description\":\"Fetch a URL and list its outgoing http(s) links\",\"inputSchema\":$tool},{\"name\":\"outline\",\"description\":\"Fetch a URL and return its heading outline\",\"inputSchema\":$tool},{\"name\":\"meta\",\"description\":\"Fetch a URL and return title/description/OpenGraph metadata as JSON\",\"inputSchema\":$tool}]}}"
     }
     if method == "tools/call" {
         let name = json_field_str(line, "name")
@@ -406,11 +513,16 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
         if url == "" {
             return mcp_error(id, "-32602", "missing required argument: url")
         }
-        if name != "fetch" && name != "links" && name != "outline" {
+        if name != "fetch" && name != "links" && name != "outline" && name != "meta" {
             return mcp_error(id, "-32602", "unknown tool: $name")
         }
-        let page = fetch(url)?
-        let text = if name == "links" { extract_links(page) } else if name == "outline" { extract_outline(page) } else { page }
+        let text = if name == "meta" {
+            let html = fetch_raw(url)?
+            page_json(url, html)
+        } else {
+            let page = fetch(url)?
+            if name == "links" { extract_links(page) } else if name == "outline" { extract_outline(page) } else { page }
+        }
         return mcp_result(id, text)
     }
     if id == "null" { return "" }
@@ -446,14 +558,38 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
     provide { http.Client.Host } {
         let args = std.os.args()
         if args.len() < 1 {
-            std.sys.Stdio.eprintln("usage: blood-browser <url> | blood-browser mcp")
-            std.sys.Stdio.eprintln("example: blood-browser https://example.com/")
+            std.sys.Stdio.eprintln("usage: sanguine [--json] <url> [url...] | sanguine mcp | sanguine --version")
+            std.sys.Stdio.eprintln("example: sanguine https://example.com/")
         } else if args[0] == "mcp" {
             mcp_loop()?
+        } else if args[0] == "--version" || args[0] == "-V" {
+            std.sys.Stdio.write_out("sanguine 0.3.0\n")?
+        } else if args[0] == "--help" || args[0] == "-h" {
+            std.sys.Stdio.write_out("sanguine 0.3.0 — headless browser for AI agents, written in Blood\nusage: sanguine [--json] <url> [url...] | sanguine mcp | sanguine --version\n")?
         } else {
-            let url = args[0]
-            let page = fetch(url)?
-            std.sys.Stdio.write_out(page)?
+            let json_mode = args[0] == "--json"
+            let start: u64 = if json_mode { 1 } else { 0 }
+            if json_mode && args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: sanguine --json <url> [url...]")
+            } else {
+                if json_mode && args.len() > 2 { std.sys.Stdio.write_out("[\n")? }
+                let i: u64 = start
+                while i < args.len() {
+                    let url = args[i]
+                    if json_mode {
+                        let html = fetch_raw(url)?
+                        if i > start { std.sys.Stdio.write_out(",\n")? }
+                        std.sys.Stdio.write_out(page_json(url, html))?
+                        std.sys.Stdio.write_out("\n")?
+                    } else {
+                        let page = fetch(url)?
+                        std.sys.Stdio.write_out(page)?
+                        if i + 1 < args.len() { std.sys.Stdio.write_out("\n---\n\n")? }
+                    }
+                    i = i + 1
+                }
+                if json_mode && args.len() > 2 { std.sys.Stdio.write_out("]\n")? }
+            }
         }
     }
 }
@@ -479,4 +615,19 @@ test "mcp json helpers and extractors" {
     let md = "# Title\n\n## Part\n\nSee [x](https://example.com/) and [y](https://iana.org/).\n"
     assert extract_outline(md).contains("## Part")
     assert extract_links(md).contains("- https://iana.org/")
+}
+
+test "v0.3 meta, base href, dotdot, json" {
+    let html = "<html><head><title>T</title><base href=\"https://cdn.example/app/\"><meta name=\"description\" content=\"Desc &amp; more\"><meta property=\"og:title\" content=\"OG T\"></head><body><h1>Hi</h1><a href=\"page.html\">p</a></body></html>"
+    assert meta_field(html, "description") == "Desc & more"
+    assert meta_field(html, "og:title") == "OG T"
+    assert page_title(html) == "T"
+    let md = render(html, "https://site.example/index.html")
+    assert md.contains("[p](https://cdn.example/app/page.html)")
+    assert resolve_link("../up.html", "https://a.example/x/y/page.html") == "https://a.example/x/up.html"
+    assert resolve_link("./same.html", "https://a.example/x/page.html") == "https://a.example/x/same.html"
+    let js = page_json("https://site.example/", html)
+    assert js.contains("\"title\":\"T\"")
+    assert js.contains("\"og_title\":\"OG T\"")
+    assert js.contains("\"links\":[\"https://cdn.example/app/page.html\"]")
 }
