@@ -1,9 +1,9 @@
-# Blood Browser 🩸🌐
+# Sanguine 🩸🌐
 
 **A headless browser for AI agents, written in [Blood](https://github.com/anomalyco/blood).**
 
 Inspired by [Obscura](https://github.com/h4ckf0r0day/obscura) (the Rust headless
-browser for agents), Blood Browser asks: how far can Blood — the systems
+browser for agents), Sanguine asks: how far can Blood — the systems
 language built for AI agents — go as a browser core?
 
 > A Liessiless creation
@@ -11,7 +11,7 @@ language built for AI agents — go as a browser core?
 ## What it does today (v0.2)
 
 ```sh
-blood-browser https://example.com/
+sanguine https://example.com/
 ```
 
 - **Fetches** a URL with Blood's own `http` package (native TLS 1.3),
@@ -45,10 +45,10 @@ This domain is for use in illustrative examples in documents...
 
 ## MCP server (agents plug it in)
 
-Blood Browser speaks MCP over stdio — native Blood, no wrapper:
+Sanguine speaks MCP over stdio — native Blood, no wrapper:
 
 ```sh
-blood-browser mcp
+sanguine mcp
 ```
 
 Tools: `fetch(url)` → clean Markdown, `links(url)` → outgoing links,
@@ -60,8 +60,8 @@ Add it to any MCP client:
 ```json
 {
   "mcpServers": {
-    "blood-browser": {
-      "command": "blood-browser",
+    "sanguine": {
+      "command": "sanguine",
       "args": ["mcp"]
     }
   }
@@ -69,7 +69,7 @@ Add it to any MCP client:
 ```
 
 (Use the full path to the built binary if it is not on your `PATH`:
-`blood build -o blood-browser`, then point `command` at `./blood-browser`.)
+`blood build -o sanguine`, then point `command` at `./sanguine`.)
 
 Verified live transcript: [examples/mcp-transcript.jsonl](examples/mcp-transcript.jsonl)
 (initialize → tools/list → fetch/links/outline against example.com and
@@ -77,7 +77,7 @@ Wikipedia, plus an unknown-tool error).
 
 ## Honest limits (read this)
 
-Blood Browser is a **prototype core**, not yet an Obscura replacement:
+Sanguine is a **prototype core**, not yet an Obscura replacement:
 
 - ❌ No JavaScript execution (JS-rendered pages come back mostly empty)
 - ❌ No CSS layout / rendering / screenshots
@@ -97,8 +97,8 @@ Requires the Blood toolchain (0.0.26 or newer):
 # install Blood (inspect the installer first — always)
 # see https://github.com/anomalyco/blood
 
-git clone https://github.com/Liessiless/blood-browser.git
-cd blood-browser
+git clone https://github.com/Liessiless/sanguine.git
+cd sanguine
 blood check
 blood test
 blood run -- https://example.com/

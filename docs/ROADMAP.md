@@ -1,7 +1,7 @@
 # Roadmap to Obscura parity
 
 Obscura = JS execution + CSS layout + screenshots + clicking + MCP/CDP,
-in Rust, ~50ms page loads. Blood Browser today = fetch + parse + Markdown.
+in Rust, ~50ms page loads. Sanguine today = fetch + parse + Markdown.
 
 Phases (each independently useful):
 
