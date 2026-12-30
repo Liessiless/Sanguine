@@ -1,0 +1,9 @@
+# Blood build artifacts
+blood-browser-bin
+*.wasm
+.blood/
+target/
+
+# OS / editor
+.DS_Store
+*.swp

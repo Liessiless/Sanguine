@@ -1,0 +1,99 @@
+# Blood Browser 🩸🌐
+
+**A headless browser for AI agents, written in [Blood](https://github.com/anomalyco/blood).**
+
+Inspired by [Obscura](https://github.com/h4ckf0r0day/obscura) (the Rust headless
+browser for agents), Blood Browser asks: how far can Blood — the systems
+language built for AI agents — go as a browser core?
+
+> A Liessiless creation
+
+## What it does today (v0.1)
+
+```sh
+blood-browser https://example.com/
+```
+
+- **Fetches** a URL with Blood's own `http` package (native TLS 1.3),
+  following redirects, with a 20s timeout and 4 MB response cap.
+  On proxy-only networks it falls back to `curl` for transport only —
+  clearly labelled in the output — because Blood's client has no
+  HTTP-proxy (CONNECT) support yet. Parsing/rendering is always Blood.
+- **Parses** HTML with a hand-written tokenizer (no DOM): title,
+  headings, paragraphs, links, lists, images (alt + src), tables,
+  blockquotes; strips scripts/styles/nav noise; decodes entities.
+- **Renders** clean Markdown an agent (or human) can read directly,
+  with a one-line telemetry header (status, HTML size, transport).
+
+Output looks like:
+
+```markdown
+HTTP 200 · 1256 bytes of HTML · transport: Blood http (native TLS, unaudited)
+
+# Example Domain
+
+Source: https://example.com/
+
+---
+
+# Example Domain
+
+This domain is for use in illustrative examples in documents...
+[More information...](https://www.iana.org/domains/example)
+```
+
+## Honest limits (read this)
+
+Blood Browser is a **prototype core**, not yet an Obscura replacement:
+
+- ❌ No JavaScript execution (JS-rendered pages come back mostly empty)
+- ❌ No CSS layout / rendering / screenshots
+- ❌ No clicking, forms, cookies, or sessions
+- ⚠️ Blood itself is early pre-alpha; its TLS stack is unaudited and
+  the language has no backward-compatibility guarantee before 1.0
+- ⚠️ Native fetch needs a direct network (no proxy support upstream yet)
+
+What it *is*: a small, fast, dependency-light fetch → parse → Markdown
+pipeline in ~260 lines of Blood, with tests, that an agent can shell out to.
+
+## Install / run
+
+Requires the Blood toolchain (0.0.26 or newer):
+
+```sh
+# install Blood (inspect the installer first — always)
+# see https://github.com/anomalyco/blood
+
+git clone https://github.com/Liessiless/blood-browser.git
+cd blood-browser
+blood check
+blood test
+blood run -- https://example.com/
+```
+
+## Roadmap — to actually work like Obscura
+
+| Phase | Goal | Notes |
+|---|---|---|
+| 0.1 ✅ | Fetch + HTML tokenizer + Markdown | this release |
+| 0.2 | Robustness | charset decoding, relative-URL resolution, `<base>`, meta/OG extraction, JSON output mode, batch URLs, disk cache |
+| 0.3 | Agent interface | MCP server (`fetch`, `links`, `outline` tools), `--json`, structured errors, rate limiting, robots.txt respect |
+| 0.4 | DOM-lite | real tree parser, CSS selectors, `querySelector`-style extraction API |
+| 0.5 | CSS-lite | cascade subset for visibility (`display:none`, hidden) so extraction matches what humans see |
+| 1.0 | JS engine | the boss fight: embed/port a JS engine (e.g. QuickJS-class) via Blood FFI/WASM, `document`/`window` shims, fetch/XHR, timers — unlocks JS-rendered pages |
+| 1.1 | Interaction | clicking, forms, cookies/sessions, screenshots (layout + paint), CDP-compatible endpoint for Puppeteer/Playwright |
+
+Each phase is shippable on its own; 1.0 is where it becomes a true
+Obscura peer rather than a fast reader.
+
+## Development
+
+```sh
+blood check   # type/effect check
+blood test    # unit tests (render pipeline)
+blood guide   # language reference
+```
+
+## Licence
+
+MIT — see [LICENSE](LICENSE). Credit: Liessiless.

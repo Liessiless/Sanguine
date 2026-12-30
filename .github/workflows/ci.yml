@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  blood-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Blood is pre-alpha and ships no official GitHub Action yet.
+      # Install per https://github.com/anomalyco/blood (pin a version),
+      # then uncomment the check/test steps.
+      - name: Install Blood (placeholder)
+        run: echo "TODO pin Blood installer from anomalyco/blood releases"
+      # - name: Check
+      #   run: blood check
+      # - name: Test
+      #   run: blood test

@@ -1,0 +1,260 @@
+// blood-browser: "our own Obscura" prototype, written in Blood.
+// Fetch: Blood's own http package (http.Client.Host, TLS 1.3 via pkg/tls —
+// early pre-alpha, unaudited; see NOTES.md). Parse + render: hand-written
+// HTML tokenizer below, outputting clean Markdown for agents/humans.
+// No JavaScript execution, no CSS layout, no DOM — see NOTES.md.
+namespace blood_browser
+
+fn decode_entities(s: str) -> str {
+    let out = s.replace("&nbsp;", " ")
+    out = out.replace("&lt;", "<")
+    out = out.replace("&gt;", ">")
+    out = out.replace("&quot;", "\"")
+    out = out.replace("&#39;", "'")
+    out = out.replace("&apos;", "'")
+    out = out.replace("&mdash;", "—")
+    out = out.replace("&ndash;", "–")
+    out = out.replace("&hellip;", "…")
+    out = out.replace("&copy;", "©")
+    out = out.replace("&amp;", "&")
+    out
+}
+
+fn clean_text(s: str) -> str {
+    let out = decode_entities(s)
+    out = out.replace("\r", " ")
+    out = out.replace("\n", " ")
+    out = out.replace("\t", " ")
+    while out.contains("  ") {
+        out = out.replace("  ", " ")
+    }
+    out
+}
+
+// Extract attribute `name` (lowercase) from a tag's inner text.
+// Handles double-quoted, single-quoted and unquoted values; tries
+// lower/Capitalized/UPPER spellings (byte-slicing a tag could split UTF-8).
+fn attr(tag: str, name: str) -> str {
+    let cap = if name == "href" { "Href" } else if name == "alt" { "Alt" } else { "Src" }
+    let up = if name == "href" { "HREF" } else if name == "alt" { "ALT" } else { "SRC" }
+    let needle = "$name="
+    let at = try { tag.find(needle)? } catch { _ =>
+        try { tag.find("$cap=")? } catch { _ =>
+            try { tag.find("$up=")? } catch { _ => return "" }
+        }
+    }
+    let start = at + needle.len()
+    if start >= tag.len() { return "" }
+    let q = tag.byte(start)
+    if q == 34 || q == 39 {
+        let rest = tag[start + 1..tag.len()].clone()
+        let end = try { rest.find(if q == 34 { "\"" } else { "'" })? } catch { _ => return rest.clone() }
+        return decode_entities(rest[0..end].clone())
+    }
+    let rest = tag[start..tag.len()].clone()
+    let end = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 32 || b == 9 || b == 47 {
+            end = i
+            i = rest.len()
+        } else {
+            i = i + 1
+        }
+    }
+    decode_entities(rest[0..end].clone())
+}
+
+fn tag_name(tag: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    if tag.len() > 0 && tag.byte(0) == 47 { i = 1 }
+    while i < tag.len() {
+        let b = tag.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+        if ok {
+            if b >= 65 && b <= 90 { out.push_byte(b + 32) } else { out.push_byte(b) }
+            i = i + 1
+        } else {
+            i = tag.len()
+        }
+    }
+    out
+}
+
+fn is_block(name: str) -> bool {
+    name == "p" || name == "div" || name == "section" || name == "article" ||
+    name == "header" || name == "footer" || name == "main" || name == "nav" ||
+    name == "ul" || name == "ol" || name == "table" || name == "tr" ||
+    name == "figure" || name == "figcaption" || name == "blockquote" ||
+    name == "pre" || name == "hr" || name == "form" || name == "fieldset"
+}
+
+pub fn render(html: str, url: str) -> str {
+    let out: str = ""
+    let title: str = ""
+    let in_title = false
+    let skip_tag: str = ""
+    let pending_link: str = ""
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        if html.byte(i) == 60 {
+            // comment?
+            if i + 3 < n && html[i..i + 4] == "<!--" {
+                let rest = html[i..n].clone()
+                let end = try { rest.find("-->")? } catch { _ => rest.len() }
+                i = i + end + 3
+            } else {
+                let rest = html[i..n].clone()
+                let gt = try { rest.find(">")? } catch { _ => rest.len() }
+                let tag = if gt > 1 { rest[1..gt].clone() } else { "" }
+                let closing = tag.len() > 0 && tag.byte(0) == 47
+                let name = tag_name(tag)
+                if skip_tag != "" {
+                    if closing && name == skip_tag { skip_tag = "" }
+                } else if name == "script" || name == "style" || name == "noscript" || name == "svg" {
+                    if !closing { skip_tag = name }
+                } else if name == "title" {
+                    in_title = !closing
+                } else if name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" {
+                    if closing {
+                        out.push("\n\n")
+                    } else {
+                        out.push("\n\n")
+                        let level = name.byte(1) - 48
+                        let k: u8 = 0
+                        while k < level {
+                            out.push("#")
+                            k = k + 1
+                        }
+                        out.push(" ")
+                    }
+                } else if name == "a" {
+                    if closing {
+                        if pending_link != "" {
+                            out.push("]($pending_link)")
+                            pending_link = ""
+                        }
+                    } else {
+                        let href = attr(tag, "href")
+                        if href != "" && !href.starts_with("#") && !href.starts_with("javascript:") {
+                            pending_link = href
+                            out.push("[")
+                        }
+                    }
+                } else if name == "img" && !closing {
+                    let alt = attr(tag, "alt")
+                    let src = attr(tag, "src")
+                    if alt != "" || src != "" {
+                        out.push("\n\n![$alt]($src)\n\n")
+                    }
+                } else if name == "li" {
+                    if closing { out.push("\n") } else { out.push("\n- ") }
+                } else if name == "br" {
+                    out.push("\n")
+                } else if name == "td" || name == "th" {
+                    if closing { out.push(" | ") }
+                } else if is_block(name) {
+                    out.push("\n\n")
+                }
+                i = i + gt + 1
+            }
+        } else {
+            let rest = html[i..n].clone()
+            let lt = try { rest.find("<")? } catch { _ => rest.len() }
+            let chunk = rest[0..lt].clone()
+            if in_title {
+                title.push(clean_text(chunk).trim())
+            } else if skip_tag == "" {
+                let text = clean_text(chunk)
+                if text.trim() != "" {
+                    out.push(text)
+                } else if text != "" && !out.ends_with("\n") && !out.ends_with(" ") && out != "" {
+                    out.push(" ")
+                }
+            }
+            i = i + lt
+        }
+    }
+    // tidy: collapse 3+ newlines, trim trailing spaces per line roughly
+    let body = out
+    while body.contains("\n\n\n") {
+        body = body.replace("\n\n\n", "\n\n")
+    }
+    body = body.replace(" \n", "\n")
+    let head: str = ""
+    if title != "" {
+        head.push("# $title\n\n")
+    }
+    head.push("Source: $url\n\n---\n")
+    head.push(body.trim())
+    head.push("\n")
+    head
+}
+
+fn fetch_native(url: str) -> str needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: 20000 })
+        .with_max_response_bytes(4 * 1024 * 1024)
+    let resp = http.execute_with_redirects(req, http.RedirectConfig {})?
+    let status = resp.status
+    let final_url = resp.url.clone()
+    let text = resp.text()?
+    let rendered = render(text, if final_url != "" { final_url } else { url })
+    "HTTP $status · ${text.len()} bytes of HTML · transport: Blood http (native TLS, unaudited)\n\n$rendered"
+}
+
+// Fallback transport, clearly labelled: Blood's http client has no
+// HTTP-proxy (CONNECT) support, and some networks (incl. the VM this was
+// built on) only allow egress through a proxy. curl does transport only;
+// parsing/rendering is still Blood. On a direct network the native path
+// above is used and curl is never invoked.
+fn fetch_curl(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command([
+        "curl", "-sSL", "--max-time", "20", "--max-filesize", "4194304",
+        "-A", "blood-browser/0.1 (Blood; headless)", "--", url.clone(),
+    ])
+    cmd.timeout_ns = 25000000000u64
+    let out = std.sys.Process.run_status(cmd)?
+    let html = out.stdout
+    if html == "" {
+        return "fetch failed via curl fallback: ${out.stderr}"
+    }
+    let rendered = render(html, url)
+    "${html.len()} bytes of HTML · transport: curl fallback (Blood client has no proxy support)\n\n$rendered"
+}
+
+fn fetch(url: str) -> str needs { http.Client, std.sys.Process } fails { std.sys.IoError } {
+    try {
+        fetch_native(url)?
+    } catch {
+        _ => fetch_curl(url)?,
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { http.Client.Host } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: blood-browser <url>")
+            std.sys.Stdio.eprintln("example: blood-browser https://example.com/")
+        } else {
+            let url = args[0]
+            let page = fetch(url)?
+            std.sys.Stdio.write_out(page)?
+        }
+    }
+}
+
+test "renders title, heading, link, list, image" {
+    let html = "<html><head><title>Hi &amp; Bye</title><style>x{}</style></head><body><h1>Hello</h1><p>See <a href=\"https://example.com/\">this</a> now.</p><ul><li>One</li><li>Two</li></ul><img alt=\"cat\" src=\"cat.png\"><script>evil()</script></body></html>"
+    let md = render(html, "https://test.example/")
+    assert md.contains("# Hi & Bye")
+    assert md.contains("# Hello")
+    assert md.contains("[this](https://example.com/)")
+    assert md.contains("- One")
+    assert md.contains("![cat](cat.png)")
+    assert !md.contains("evil")
+}
