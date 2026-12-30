@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.0 — 2026-12-31
+
+CSS-lite visibility — extraction matches what humans see:
+
+- Hidden subtrees are excluded from Markdown rendering, `--json`,
+  outline, links, DOM-lite `query`, and every MCP tool. A hidden
+  ancestor hides its descendants, including text a visible ancestor
+  would otherwise capture in a query match.
+- Recognised hiding: the `hidden` attribute, `aria-hidden="true"`,
+  `<input type="hidden">`, `<template>`, inline
+  `display:none`/`visibility:hidden` (case/space-insensitive,
+  `!important` tolerated), and simple `<style>` rules whose selector
+  is a single tag, `.class` or `#id` declaring `display`/`visibility`
+  (any value, so elements can be shown again).
+- Cascade subset per property: `hidden` attribute < stylesheet rule
+  (specificity `#id` > `.class` > tag, later rule wins ties) < inline
+  style < stylesheet `!important` < inline `!important`.
+- Opt out with `--include-hidden` (fetch and query modes) or the MCP
+  `include_hidden: true` argument. Script/style/noscript/svg/template
+  contents stay out of the Markdown either way; inside query, script/
+  style text is captured only by a direct match on that element, not
+  by a visible ancestor.
+- Not guessed: descendant/compound/pseudo selectors in `<style>`,
+  `@media` and other `@`-rules, external stylesheets (never fetched),
+  CSS variables, animations. First 2000 simple declarations per page.
+- `--version`, MCP serverInfo and package version now `0.5.0`;
+  user-agent `sanguine/0.5`.
+
+Still not done (roadmap): charset decoding, disk cache, rate limiting,
+robots.txt respect, pseudo-classes/sibling combinators, JS engine (1.0).
+
 ## 0.4.0 — 2026-12-31
 
 DOM-lite + CSS selectors:

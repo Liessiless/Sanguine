@@ -10,7 +10,7 @@ language built for AI agents — go as a browser core?
 
 ![Sanguine demo — how to connect it to your AI](docs/demo.gif)
 
-## What it does today (v0.4)
+## What it does today (v0.5)
 
 ```sh
 sanguine https://example.com/
@@ -33,6 +33,9 @@ sanguine https://example.com/
   support, and `./` / `../` relative-URL normalisation.
 - **v0.4 DOM-lite:** CSS selector queries over a lightweight element
   stack (see below), in the CLI and as an MCP `query` tool.
+- **v0.5 CSS-lite visibility:** hidden subtrees are excluded from the
+  Markdown, outline, links and query results, so extraction matches
+  what a human sees (see below). `--include-hidden` opts out.
 
 Output looks like:
 
@@ -77,6 +80,41 @@ capped at 2000 bytes per match, max 500 matches), and resolved
 `:hover`, ...) and sibling combinators (`+`, `~`) are **not**
 supported — they match nothing rather than guessing.
 
+## Visibility (v0.5 CSS-lite)
+
+By default, hidden content is left out of every output (Markdown,
+`--json`, outline, links, `query`, and the MCP tools). Recognised
+hiding:
+
+- the `hidden` attribute, `aria-hidden="true"`,
+  `<input type="hidden">`, `<template>`
+- inline `style="display:none"` / `style="visibility:hidden"`
+  (case/space-insensitive, `!important` tolerated)
+- simple `<style>` rules whose selector is a single tag, `.class` or
+  `#id` declaring `display`/`visibility` — any value, so a later or
+  more specific simple rule can show an element again
+
+A hidden ancestor hides its whole subtree, including text a visible
+ancestor would otherwise capture. Cascade subset, per property:
+`hidden` attribute < stylesheet rule (specificity `#id` > `.class` >
+tag, later rule wins ties) < inline style < stylesheet `!important`
+< inline `!important` — so `style="display:block"` overrides both a
+hiding class and the `hidden` attribute, as in a browser.
+
+Opt out per run:
+
+```sh
+sanguine --include-hidden https://example.com/
+sanguine query --include-hidden https://example.com/ "p"
+# MCP tools take an optional include_hidden: true argument
+```
+
+Not guessed: descendant/compound/pseudo selectors in `<style>`
+(`div .x`, `p.intro`, `.a:hover`), `@media` and other `@`-rules,
+external stylesheets (never fetched), CSS variables and animations.
+Script/style/noscript/svg/template contents are never page text,
+with or without `--include-hidden`.
+
 ## MCP server (agents plug it in)
 
 Sanguine speaks MCP over stdio — native Blood, no wrapper:
@@ -88,6 +126,7 @@ sanguine mcp
 Tools: `fetch(url)` → clean Markdown, `links(url)` → outgoing links,
 `outline(url)` → heading outline, `meta(url)` → title/description/OG
 as JSON, `query(url, selector)` → DOM-lite selector matches as JSON.
+All exclude hidden elements unless passed `include_hidden: true`.
 Proper `initialize` / `tools/list` / `tools/call` JSON-RPC handling.
 
 Add it to any MCP client:
@@ -115,7 +154,9 @@ Wikipedia, plus an unknown-tool error).
 Sanguine is a **prototype core**, not yet an Obscura replacement:
 
 - ❌ No JavaScript execution (JS-rendered pages come back mostly empty)
-- ❌ No CSS layout / rendering / screenshots
+- ❌ No CSS layout / rendering / screenshots (CSS-lite visibility
+  only: single tag/.class/#id `<style>` rules, no `@media`, no
+  external stylesheets)
 - ❌ No clicking, forms, cookies, or sessions
 - ⚠️ DOM-lite is a selector stack, not a full DOM: no pseudo-classes,
   sibling combinators, or live tree mutation
@@ -124,7 +165,7 @@ Sanguine is a **prototype core**, not yet an Obscura replacement:
 - ⚠️ Native fetch needs a direct network (no proxy support upstream yet)
 
 What it *is*: a small, fast, dependency-light fetch → parse → Markdown
-pipeline in ~1,400 lines of Blood, with tests, that an agent can shell out to.
+pipeline in ~1,900 lines of Blood, with tests, that an agent can shell out to.
 
 ## Install / run
 
@@ -149,7 +190,7 @@ blood run -- https://example.com/
 | 0.2 ✅ | Robustness | relative-URL resolution done; charset decoding + disk cache still to come |
 | 0.3 ✅ | Agent interface | MCP server (`fetch`, `links`, `outline`, `meta`), `--json`, batch URLs, meta/OG, `<base>` done; rate limiting, robots.txt respect still to come |
 | 0.4 ✅ | DOM-lite | element-stack parser, CSS selectors (tag/#id/.class/[attr]/descendant/child/comma), CLI `query` + MCP `query` tool; pseudo-classes/siblings still to come |
-| 0.5 | CSS-lite | cascade subset for visibility (`display:none`, hidden) so extraction matches what humans see |
+| 0.5 ✅ | CSS-lite | visibility subset done: `hidden` attr, `aria-hidden`, inline `display:none`/`visibility:hidden`, single tag/.class/#id `<style>` rules with a small documented cascade, hidden subtrees excluded everywhere, `--include-hidden` opt-out; `@media`/compound selectors/external CSS still to come |
 | 1.0 | JS engine | the boss fight: embed/port a JS engine (e.g. QuickJS-class) via Blood FFI/WASM, `document`/`window` shims, fetch/XHR, timers — unlocks JS-rendered pages |
 | 1.1 | Interaction | clicking, forms, cookies/sessions, screenshots (layout + paint), CDP-compatible endpoint for Puppeteer/Playwright |
 
