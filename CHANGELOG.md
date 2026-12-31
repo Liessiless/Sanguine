@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.6.0 — 2026-12-31
+
+JS-lite — first JavaScript execution, native Blood subset interpreter
+(no FFI engine vendored yet; QuickJS-class via Blood FFI is the
+future full-JS route):
+
+- CLI: `sanguine eval [--json] <url|about:blank> "<script>"` runs the
+  page's inline scripts, then evaluates the script; text mode prints
+  console output + result, `--json` prints
+  `{result, console, title, error}`.
+- `--js` on fetch and query modes runs inline `<script>` blocks
+  (document order, shared globals, external/module scripts skipped)
+  before Markdown/query extraction, so script-mutated title/text is
+  what gets extracted.
+- MCP: new `eval(url, script)` tool (six tools total); `js: true`
+  argument on `fetch`/`links`/`outline`/`meta`/`query`.
+- Language subset: `let`/`const`/`var`, assignment and compound
+  assignment, `if`/`else`, `while`, `for`, `return`/`break`/
+  `continue`, arithmetic/comparison/logical/ternary expressions,
+  template strings, `console.log`, `Math` basics,
+  `String`/`Number`/`Boolean`, string methods, `document.title`
+  read/write, `document.URL`, `querySelector(sel).textContent`
+  read/write (full DOM-lite selector syntax for mutation),
+  `querySelectorAll(sel).length`, element `tagName`/`id`/`className`.
+  Caps: 100 KB script, 5000 statements, 1000 loop iterations.
+  Unknown identifiers/functions error instead of guessing.
+- Not supported: functions/closures, objects/arrays, classes,
+  async/promises, fetch/XHR, timers, events, external scripts,
+  modules, `innerHTML`.
+- `--version`, MCP serverInfo and package version now `0.6.0`;
+  user-agent `sanguine/0.6`. Tests 6/6.
+
+Still not done (roadmap): charset decoding, disk cache, rate
+limiting, robots.txt respect, pseudo-classes/sibling combinators,
+full JS engine via FFI (1.0).
+
 ## 0.5.0 — 2026-12-31
 
 CSS-lite visibility — extraction matches what humans see:

@@ -1,7 +1,7 @@
 # Roadmap to Obscura parity
 
 Obscura = JS execution + CSS layout + screenshots + clicking + MCP/CDP,
-in Rust, ~50ms page loads. Sanguine today = fetch + parse + Markdown + DOM-lite selector queries.
+in Rust, ~50ms page loads. Sanguine today = fetch + parse + Markdown + DOM-lite selector queries + JS-lite subset execution.
 
 Phases (each independently useful):
 
@@ -15,10 +15,17 @@ Phases (each independently useful):
    `query` + MCP `query(url, selector)`. Pseudo-classes and sibling
    combinators still pending. Charset decoding, disk cache, rate
    limiting and robots.txt respect (from 0.2/0.3) also still pending.
-4. **0.5 CSS visibility** — skip `display:none`/hidden content.
-5. **1.0 JS engine** — embed a small JS engine via FFI/WASM + DOM shims.
-   Weeks+; unlocks SPA/JS-rendered pages. The real parity gate.
-6. **1.1 Interaction** — click/forms/cookies, layout+paint screenshots,
+4. **0.5 CSS visibility** ✅ — skip `display:none`/hidden content.
+5. **0.6 JS-lite** ✅ — native Blood JS-subset interpreter: `eval`
+   CLI + MCP `eval`, inline scripts with `--js`,
+   `document.title`/`querySelector().textContent` read/write.
+   Proof of DOM-mutation plumbing, not a full engine.
+6. **0.7 Robustness II** — charset decoding, disk cache, rate
+   limiting, robots.txt respect.
+7. **1.0 JS engine** — embed a small JS engine via FFI/WASM + DOM
+   shims. Weeks+; unlocks SPA/JS-rendered pages. The real parity
+   gate: full Chrome-grade JS, but lighter and agent-first.
+8. **1.1 Interaction** — click/forms/cookies, layout+paint screenshots,
    CDP endpoint for Puppeteer/Playwright compatibility.
 
 Upstream dependencies to watch: Blood proxy support, TLS audit,

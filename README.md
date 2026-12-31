@@ -10,7 +10,7 @@ language built for AI agents — go as a browser core?
 
 ![Sanguine demo — how to connect it to your AI](docs/demo.gif)
 
-## What it does today (v0.5)
+## What it does today (v0.6)
 
 ```sh
 sanguine https://example.com/
@@ -36,6 +36,9 @@ sanguine https://example.com/
 - **v0.5 CSS-lite visibility:** hidden subtrees are excluded from the
   Markdown, outline, links and query results, so extraction matches
   what a human sees (see below). `--include-hidden` opts out.
+- **v0.6 JS-lite:** a small JavaScript subset interpreter in native
+  Blood — `eval`, inline `<script>` execution with `--js`, and an MCP
+  `eval` tool (see below). First JS proof, not a full engine.
 
 Output looks like:
 
@@ -115,6 +118,44 @@ external stylesheets (never fetched), CSS variables and animations.
 Script/style/noscript/svg/template contents are never page text,
 with or without `--include-hidden`.
 
+## JS-lite (v0.6)
+
+Evaluate a script against a page (inline scripts run first), or run a
+page's inline scripts before extracting:
+
+```sh
+sanguine eval --json https://example.com/ "document.title"
+# {"result":"Example Domain","console":[],"title":"Example Domain","error":""}
+
+sanguine eval https://en.wikipedia.org/wiki/Headless_browser \
+  "document.querySelector('h1').textContent"
+# Headless browser
+
+sanguine --js https://example.com/          # inline <script> first
+sanguine query --js https://example.com/ "p"
+# MCP: eval(url, script) tool, or js: true on fetch/links/outline/meta/query
+```
+
+Supported subset: `let`/`const`/`var`, assignment (`=`, `+=`, `-=`,
+`*=`, `/=`, `++`, `--`), `if`/`else`, `while`, `for`, `return`/
+`break`/`continue`, arithmetic/comparison/logical/ternary
+expressions, template strings, `console.log`, `Math`
+floor/ceil/round/abs/max/min, `String`/`Number`/`Boolean`,
+`document.title` (read/write), `document.URL`,
+`document.querySelector(sel).textContent`/`innerText` (read/write,
+full DOM-lite selector syntax), `querySelectorAll(sel).length`,
+element `tagName`/`id`/`className`, string
+`length`/`toUpperCase`/`toLowerCase`/`trim`/`includes`/
+`startsWith`/`endsWith`. Caps: 100 KB script, 5000 statements, 1000
+iterations per loop. Unknown identifiers/functions are errors.
+
+Not supported yet: functions/closures, objects/arrays, classes,
+async/promises, `fetch`/XHR, timers, events, external scripts,
+modules, `innerHTML`. The future full-JS route is embedding a
+QuickJS-class engine via Blood FFI with `document`/`window` shims —
+Chrome-grade JS, but lighter and agent-first. JS-lite is the proof
+that the DOM mutation plumbing works end to end.
+
 ## MCP server (agents plug it in)
 
 Sanguine speaks MCP over stdio — native Blood, no wrapper:
@@ -125,8 +166,11 @@ sanguine mcp
 
 Tools: `fetch(url)` → clean Markdown, `links(url)` → outgoing links,
 `outline(url)` → heading outline, `meta(url)` → title/description/OG
-as JSON, `query(url, selector)` → DOM-lite selector matches as JSON.
-All exclude hidden elements unless passed `include_hidden: true`.
+as JSON, `query(url, selector)` → DOM-lite selector matches as JSON,
+`eval(url, script)` → JS-lite result/console/title/error as JSON.
+All exclude hidden elements unless passed `include_hidden: true`;
+`fetch`/`links`/`outline`/`meta`/`query` run inline scripts first
+when passed `js: true`.
 Proper `initialize` / `tools/list` / `tools/call` JSON-RPC handling.
 
 Add it to any MCP client:
@@ -153,7 +197,8 @@ Wikipedia, plus an unknown-tool error).
 
 Sanguine is a **prototype core**, not yet an Obscura replacement:
 
-- ❌ No JavaScript execution (JS-rendered pages come back mostly empty)
+- ⚠️ JavaScript is JS-lite only (subset above): real SPA/framework
+  pages still come back mostly empty until the FFI engine lands
 - ❌ No CSS layout / rendering / screenshots (CSS-lite visibility
   only: single tag/.class/#id `<style>` rules, no `@media`, no
   external stylesheets)
@@ -165,7 +210,7 @@ Sanguine is a **prototype core**, not yet an Obscura replacement:
 - ⚠️ Native fetch needs a direct network (no proxy support upstream yet)
 
 What it *is*: a small, fast, dependency-light fetch → parse → Markdown
-pipeline in ~1,900 lines of Blood, with tests, that an agent can shell out to.
+pipeline in ~3,300 lines of Blood, with tests, that an agent can shell out to.
 
 ## Install / run
 
@@ -191,7 +236,9 @@ blood run -- https://example.com/
 | 0.3 ✅ | Agent interface | MCP server (`fetch`, `links`, `outline`, `meta`), `--json`, batch URLs, meta/OG, `<base>` done; rate limiting, robots.txt respect still to come |
 | 0.4 ✅ | DOM-lite | element-stack parser, CSS selectors (tag/#id/.class/[attr]/descendant/child/comma), CLI `query` + MCP `query` tool; pseudo-classes/siblings still to come |
 | 0.5 ✅ | CSS-lite | visibility subset done: `hidden` attr, `aria-hidden`, inline `display:none`/`visibility:hidden`, single tag/.class/#id `<style>` rules with a small documented cascade, hidden subtrees excluded everywhere, `--include-hidden` opt-out; `@media`/compound selectors/external CSS still to come |
-| 1.0 | JS engine | the boss fight: embed/port a JS engine (e.g. QuickJS-class) via Blood FFI/WASM, `document`/`window` shims, fetch/XHR, timers — unlocks JS-rendered pages |
+| 0.6 ✅ | JS-lite | native Blood JS-subset interpreter: `eval` CLI + MCP `eval` tool, inline `<script>` with `--js`, `document.title`/`querySelector().textContent` read/write, console.log; functions/objects/async/external scripts still to come |
+| 0.7 | Robustness II | charset decoding, disk cache, rate limiting, robots.txt respect |
+| 1.0 | JS engine | the boss fight: embed/port a JS engine (e.g. QuickJS-class) via Blood FFI/WASM, `document`/`window` shims, fetch/XHR, timers — full Chrome-grade JS, but lighter/agent-first; unlocks JS-rendered pages |
 | 1.1 | Interaction | clicking, forms, cookies/sessions, screenshots (layout + paint), CDP-compatible endpoint for Puppeteer/Playwright |
 
 Each phase is shippable on its own; 1.0 is where it becomes a true

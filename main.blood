@@ -2,7 +2,7 @@
 // Fetch: Blood's own http package (http.Client.Host, TLS 1.3 via pkg/tls —
 // early pre-alpha, unaudited; see NOTES.md). Parse + render: hand-written
 // HTML tokenizer below, outputting clean Markdown for agents/humans.
-// No JavaScript execution, no CSS layout; DOM-lite selectors (v0.4),
+// JS-lite subset execution (v0.6), no CSS layout; DOM-lite selectors (v0.4),
 // CSS-lite visibility (v0.5: hidden / display:none / visibility:hidden).
 namespace blood_browser
 
@@ -748,7 +748,7 @@ fn render_opts(html: str, url: str, include_hidden: bool) -> str {
     head
 }
 
-fn fetch_native(url: str, include_hidden: bool) -> str needs { http.Client } fails { http.ClientError } {
+fn fetch_native(url: str, include_hidden: bool, run_js: bool) -> str needs { http.Client } fails { http.ClientError } {
     let req = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout { total_ms: 20000 })
         .with_max_response_bytes(4 * 1024 * 1024)
@@ -756,7 +756,8 @@ fn fetch_native(url: str, include_hidden: bool) -> str needs { http.Client } fai
     let status = resp.status
     let final_url = resp.url.clone()
     let text = resp.text()?
-    let rendered = render_opts(text, if final_url != "" { final_url } else { url }, include_hidden)
+    let page_html = if run_js { js_run_inline(text, if final_url != "" { final_url.clone() } else { url.clone() }) } else { text }
+    let rendered = render_opts(page_html, if final_url != "" { final_url } else { url }, include_hidden)
     "HTTP $status · ${text.len()} bytes of HTML · transport: Blood http (native TLS, unaudited)\n\n$rendered"
 }
 
@@ -765,10 +766,10 @@ fn fetch_native(url: str, include_hidden: bool) -> str needs { http.Client } fai
 // built on) only allow egress through a proxy. curl does transport only;
 // parsing/rendering is still Blood. On a direct network the native path
 // above is used and curl is never invoked.
-fn fetch_curl(url: str, include_hidden: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+fn fetch_curl(url: str, include_hidden: bool, run_js: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command([
         "curl", "-sSL", "--max-time", "20", "--max-filesize", "4194304",
-        "-A", "sanguine/0.5 (Blood; headless)", "--", url.clone(),
+        "-A", "sanguine/0.6 (Blood; headless)", "--", url.clone(),
     ])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -778,15 +779,16 @@ fn fetch_curl(url: str, include_hidden: bool) -> str needs { std.sys.Process } f
     if html == "" {
         return "fetch failed via curl fallback: status=${out.status} stderr=${out.stderr}"
     }
-    let rendered = render_opts(html, url, include_hidden)
+    let page_html = if run_js { js_run_inline(html, url) } else { html.clone() }
+    let rendered = render_opts(page_html, url, include_hidden)
     "${html.len()} bytes of HTML · transport: curl fallback (Blood client has no proxy support)\n\n$rendered"
 }
 
-fn fetch(url: str, include_hidden: bool) -> str needs { http.Client, std.sys.Process } fails { std.sys.IoError } {
+fn fetch(url: str, include_hidden: bool, run_js: bool) -> str needs { http.Client, std.sys.Process } fails { std.sys.IoError } {
     try {
-        fetch_native(url, include_hidden)?
+        fetch_native(url, include_hidden, run_js)?
     } catch {
-        _ => fetch_curl(url, include_hidden)?,
+        _ => fetch_curl(url, include_hidden, run_js)?,
     }
 }
 
@@ -830,7 +832,7 @@ fn fetch_raw_native(url: str) -> str needs { http.Client } fails { http.ClientEr
 fn fetch_raw_curl(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command([
         "curl", "-sSL", "--max-time", "20", "--max-filesize", "4194304",
-        "-A", "sanguine/0.5 (Blood; headless)", "--", url.clone(),
+        "-A", "sanguine/0.6 (Blood; headless)", "--", url.clone(),
     ])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -1466,6 +1468,1399 @@ fn query_json_opts(url: str, html: str, selector: str, include_hidden: bool) -> 
     "{\"url\":\"${json_escape(url)}\",\"selector\":\"${json_escape(selector)}\",\"count\":$count,\"matches\":[$items]}"
 }
 
+// ---- v0.6: JS-lite ----
+// Smallest real JavaScript proof, native Blood (no FFI engine vendored
+// tonight: QuickJS/mujs via Blood FFI is the future full-JS route).
+// Supported subset, documented honestly in README: let/const/var,
+// assignment (+=/-=/*=, ++/--), if/else, while, for, return/break/
+// continue, arithmetic/comparison/logical/ternary expressions, string
+// + number + boolean + null/undefined, console.log, Math basics,
+// String/Number/Boolean, document.title (read/write), document.URL,
+// document.querySelector(sel).textContent/innerText (read/write),
+// querySelectorAll(sel).length, element tagName/id/className, string
+// length/toUpperCase/toLowerCase/trim/includes/startsWith/endsWith.
+// Inline <script> blocks run with --js / MCP js:true / eval.
+// Not supported: functions/closures, objects/arrays, classes, async,
+// fetch/XHR, timers, events, external scripts, modules. Unknown
+// identifiers/functions are errors, never guessed. Caps: 100 KB
+// script, 5000 statements, 1000 loop iterations per loop.
+// Values are tagged strings: s: n: b: e:(element selector)
+// l:(selector list) u:undefined z:null.
+
+struct Js {
+    src: str
+    pos: u64
+    env: str
+    html: str
+    url: str
+    log: str
+    err: str
+    val: str
+    flow: str
+    next: u64
+}
+
+fn js_clean(s: str) -> str {
+    strip_controls(s)
+}
+
+fn js_num_str(f: f64) -> str {
+    if f != f { return "NaN" }
+    if f > 1.0e15 || f < -1.0e15 { return "$f" }
+    let i = f.to_i64()
+    if i.to_f64() == f { return "$i" }
+    let out = "$f"
+    while out.contains(".") && out.ends_with("0") {
+        out = out[0..out.len() - 1].clone()
+    }
+    if out.ends_with(".") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+fn js_display(v: str) -> str {
+    if v.starts_with("s:") { return v[2..v.len()].clone() }
+    if v.starts_with("n:") { return v[2..v.len()].clone() }
+    if v.starts_with("b:") { return v[2..v.len()].clone() }
+    if v.starts_with("e:") { return "[object Element]" }
+    if v.starts_with("l:") { return "[object NodeList]" }
+    if v.starts_with("z:") { return "null" }
+    "undefined"
+}
+
+fn js_typeof(v: str) -> str {
+    if v.starts_with("s:") { return "string" }
+    if v.starts_with("n:") { return "number" }
+    if v.starts_with("b:") { return "boolean" }
+    if v.starts_with("u:") { return "undefined" }
+    "object"
+}
+
+fn js_truthy(v: str) -> bool {
+    if v.starts_with("b:") { return v == "b:true" }
+    if v.starts_with("s:") { return v.len() > 2 }
+    if v.starts_with("n:") {
+        let d = v[2..v.len()].clone()
+        return d != "0" && d != "NaN" && d != ""
+    }
+    if v.starts_with("e:") || v.starts_with("l:") { return true }
+    false
+}
+
+fn js_num(v: str) -> f64 {
+    if v.starts_with("n:") {
+        return try { std.num.parse_f64(v[2..v.len()].clone())? } catch { _ => 0.0 }
+    }
+    if v == "b:true" { return 1.0 }
+    if v.starts_with("s:") {
+        let t = v[2..v.len()].clone().trim()
+        if t == "" { return 0.0 }
+        return try { std.num.parse_f64(t)? } catch { _ => 0.0 }
+    }
+    0.0
+}
+
+fn js_env_get(env: str, name: str) -> str {
+    if env == "" { return "" }
+    let recs = env.split(rec_sep())
+    let i: u64 = 0
+    while i < recs.len() {
+        let f = recs[i].split(attr_sep())
+        if f.len() >= 2 && f[0] == name { return f[1].clone() }
+        i = i + 1
+    }
+    ""
+}
+
+fn js_env_set(env: str, name: str, val: str) -> str {
+    let out: str = ""
+    let done = false
+    if env != "" {
+        let recs = env.split(rec_sep())
+        let i: u64 = 0
+        while i < recs.len() {
+            let f = recs[i].split(attr_sep())
+            if f.len() >= 2 {
+                if out != "" { out.push(rec_sep()) }
+                if f[0] == name {
+                    out.push("$name${attr_sep()}$val")
+                    done = true
+                } else {
+                    out.push(recs[i].clone())
+                }
+            }
+            i = i + 1
+        }
+    }
+    if !done {
+        if out != "" { out.push(rec_sep()) }
+        out.push("$name${attr_sep()}$val")
+    }
+    out
+}
+
+fn js_escape_html(s: str) -> str {
+    let out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out
+}
+
+fn js_set_title(html: str, text: str) -> str {
+    let esc = js_escape_html(text)
+    let lower = lower_ascii(html)
+    let at = try { lower.find("<title")? } catch { _ => html.len() + 1 }
+    if at <= html.len() {
+        let rest = html[at..html.len()].clone()
+        let gt = try { rest.find(">")? } catch { _ => rest.len() }
+        let body_at = at + gt + 1
+        let body = html[body_at..html.len()].clone()
+        let end = try { lower_ascii(body).find("</title")? } catch { _ => body.len() }
+        let out = html[0..body_at].clone()
+        out.push(esc)
+        out.push(body[end..body.len()].clone())
+        return out
+    }
+    let head_at = try { lower.find("<head")? } catch { _ => html.len() + 1 }
+    if head_at <= html.len() {
+        let rest = html[head_at..html.len()].clone()
+        let gt = try { rest.find(">")? } catch { _ => rest.len() }
+        let insert = head_at + gt + 1
+        let out = html[0..insert].clone()
+        out.push("<title>$esc</title>")
+        out.push(html[insert..html.len()].clone())
+        return out
+    }
+    "<title>$esc</title>$html"
+}
+
+fn js_first_match(html: str, url: str, sel: str) -> str {
+    let captures = query_matches_opts(html, url, sel, true)
+    if captures == "" { return "" }
+    let recs = captures.split(rec_sep())
+    recs[0].clone()
+}
+
+fn js_element_text(html: str, url: str, sel: str) -> str {
+    let rec = js_first_match(html, url, sel)
+    if rec == "" { return "" }
+    let f = rec.split(field_sep())
+    if f.len() < 4 { return "" }
+    collapse_ws(f[3].clone())
+}
+
+// Replace inner content of first element matching sel (full selector
+// syntax via match_group + ancestor stack, same as query).
+fn js_set_element_text(html: str, sel: str, text: str) -> str {
+    let parsed = parse_selector(sel)
+    if parsed.trim() == "" { return html.clone() }
+    let groups = parsed.split(group_sep())
+    let fs = field_sep()
+    let rs = rec_sep()
+    let stack: str = ""
+    let skip_tag: str = ""
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        if html.byte(i) == 60 {
+            if i + 3 < n && html[i..i + 4] == "<!--" {
+                let rest = html[i..n].clone()
+                let end = try { rest.find("-->")? } catch { _ => rest.len() }
+                i = i + end + 3
+            } else {
+                let rest = html[i..n].clone()
+                let gt = try { rest.find(">")? } catch { _ => rest.len() }
+                let tag = if gt > 1 { rest[1..gt].clone() } else { "" }
+                let closing = tag.len() > 0 && tag.byte(0) == 47
+                let name = tag_name(tag)
+                if name == "" {
+                } else if skip_tag != "" && !(closing && name == skip_tag) {
+                } else if closing {
+                    if name == skip_tag { skip_tag = "" }
+                    let popped = false
+                    while stack != "" && !popped {
+                        let top_tag = entry_field(stack_top(stack), 0)
+                        stack = stack_pop(stack)
+                        if top_tag == name { popped = true }
+                    }
+                } else {
+                    let raw = strip_controls(tag)
+                    let id = strip_controls(attr(tag, "id"))
+                    let class = collapse_ws(strip_controls(attr(tag, "class")))
+                    let matched = false
+                    let g: u64 = 0
+                    while g < groups.len() && !matched {
+                        if match_group(groups[g].clone(), stack, name, id, class, raw) {
+                            matched = true
+                        }
+                        g = g + 1
+                    }
+                    let self_closing = tag.trim().ends_with("/")
+                    if matched && !is_void_tag(name) && !self_closing {
+                        // find matching close, counting nested same-tag
+                        let inner_at = i + gt + 1
+                        let depth: u64 = 1
+                        let j = inner_at
+                        while j < n && depth > 0 {
+                            if html.byte(j) == 60 {
+                                let r2 = html[j..n].clone()
+                                let gt2 = try { r2.find(">")? } catch { _ => r2.len() }
+                                let t2 = if gt2 > 1 { r2[1..gt2].clone() } else { "" }
+                                let n2 = tag_name(t2)
+                                let c2 = t2.len() > 0 && t2.byte(0) == 47
+                                if n2 == name && c2 {
+                                    depth = depth - 1
+                                    if depth == 0 {
+                                        let out = html[0..inner_at].clone()
+                                        out.push(js_escape_html(text))
+                                        out.push(html[j..n].clone())
+                                        return out
+                                    }
+                                } else if n2 == name && !t2.trim().ends_with("/") {
+                                    depth = depth + 1
+                                }
+                                j = j + gt2 + 1
+                            } else {
+                                j = j + 1
+                            }
+                        }
+                        return html.clone()
+                    }
+                    if !is_void_tag(name) && !self_closing {
+                        let entry = "$name$fs$id$fs$class$fs$raw${fs}-1${fs}0"
+                        if stack != "" { stack.push(rs) }
+                        stack.push(entry)
+                        if name == "script" || name == "style" || name == "noscript" ||
+                           name == "svg" || name == "template" {
+                            skip_tag = name
+                        }
+                    }
+                }
+                i = i + gt + 1
+            }
+        } else {
+            let rest = html[i..n].clone()
+            let lt = try { rest.find("<")? } catch { _ => rest.len() }
+            i = i + lt
+        }
+    }
+    html.clone()
+}
+
+fn js_ws(move st: Js) -> Js {
+    let s = st
+    while s.pos < s.src.len() {
+        let b = s.src.byte(s.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            s.pos = s.pos + 1
+        } else if b == 47 && s.pos + 1 < s.src.len() && s.src.byte(s.pos + 1) == 47 {
+            while s.pos < s.src.len() && s.src.byte(s.pos) != 10 { s.pos = s.pos + 1 }
+        } else if b == 47 && s.pos + 1 < s.src.len() && s.src.byte(s.pos + 1) == 42 {
+            s.pos = s.pos + 2
+            while s.pos + 1 < s.src.len() &&
+                  !(s.src.byte(s.pos) == 42 && s.src.byte(s.pos + 1) == 47) {
+                s.pos = s.pos + 1
+            }
+            if s.pos + 1 < s.src.len() { s.pos = s.pos + 2 }
+        } else {
+            return s
+        }
+    }
+    s
+}
+
+fn js_peek(st: Js) -> u64 {
+    if st.pos >= st.src.len() { return 0 }
+    st.src.byte(st.pos).to_u64()
+}
+
+fn js_starts(st: Js, needle: str) -> bool {
+    if st.pos + needle.len() > st.src.len() { return false }
+    st.src[st.pos..st.pos + needle.len()] == needle
+}
+
+fn js_is_ident_start(b: u64) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+}
+
+fn js_is_ident(b: u64) -> bool {
+    js_is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+fn js_read_ident(move st: Js) -> Js {
+    let s = js_ws(move st)
+    let start = s.pos
+    while s.pos < s.src.len() && js_is_ident(s.src.byte(s.pos).to_u64()) {
+        s.pos = s.pos + 1
+    }
+    s.val = if s.pos > start { s.src[start..s.pos].clone() } else { "" }
+    s
+}
+
+
+fn js_parse_string(move st: Js) -> Js {
+    let s = st
+    let q = s.src.byte(s.pos)
+    s.pos = s.pos + 1
+    let out: str = ""
+    while s.pos < s.src.len() {
+        let b = s.src.byte(s.pos)
+        if b == q {
+            s.pos = s.pos + 1
+            s.val = "s:${js_clean(out)}"
+            return s
+        } else if b == 92 && s.pos + 1 < s.src.len() {
+            let e = s.src.byte(s.pos + 1)
+            if e == 110 { out.push("\n") }
+            else if e == 116 { out.push("\t") }
+            else if e == 114 { out.push("\r") }
+            else if e == 36 && q == 96 { out.push("$") }
+            else { out.push(s.src[s.pos + 1..s.pos + 2].clone()) }
+            s.pos = s.pos + 2
+        } else if b == 36 && q == 96 && s.pos + 1 < s.src.len() && s.src.byte(s.pos + 1) == 123 {
+            // template ${expr}
+            s.pos = s.pos + 2
+            s = js_parse_expr(move s)
+            if s.err != "" { return s }
+            out.push(js_display(s.val))
+            s = js_ws(move s)
+            if js_peek(s) == 125 { s.pos = s.pos + 1 }
+        } else {
+            let n: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            let end = if s.pos + n <= s.src.len() { s.pos + n } else { s.src.len() }
+            out.push(s.src[s.pos..end].clone())
+            s.pos = end
+        }
+    }
+    s.err = "SyntaxError: unterminated string"
+    s
+}
+
+// Parse "(expr)" or "(expr, expr)" — returns first in val, second in flow.
+fn js_parse_args(move st: Js) -> Js {
+    let s = js_ws(move st)
+    s.flow = ""
+    if js_peek(s) != 40 {
+        s.err = "SyntaxError: expected ("
+        return s
+    }
+    s.pos = s.pos + 1
+    s = js_ws(move s)
+    if js_peek(s) == 41 {
+        s.pos = s.pos + 1
+        s.val = "u:"
+        return s
+    }
+    s = js_parse_expr(move s)
+    if s.err != "" { return s }
+    let first = s.val.clone()
+    let second: str = ""
+    let log = s.log.clone()
+    s = js_ws(move s)
+    while js_peek(s) == 44 {
+        s.pos = s.pos + 1
+        s = js_parse_expr(move s)
+        if s.err != "" { return s }
+        if second == "" { second = s.val.clone() }
+        log.push(s.log[s.log.len()..s.log.len()].clone())
+        s = js_ws(move s)
+    }
+    if js_peek(s) == 41 { s.pos = s.pos + 1 }
+    s.val = first
+    s.flow = second
+    s
+}
+
+fn js_postfix(move st: Js) -> Js {
+    let s = st
+    while true {
+        if s.err != "" { return s }
+        let save = s.pos
+        s = js_ws(move s)
+        if js_peek(s) != 46 {
+            s.pos = save
+            return s
+        }
+        // member access; but ".." or ".5" is not member access
+        if s.pos + 1 < s.src.len() && s.src.byte(s.pos + 1) >= 48 && s.src.byte(s.pos + 1) <= 57 {
+            s.pos = save
+            return s
+        }
+        s.pos = s.pos + 1
+        s = js_read_ident(move s)
+        let member = s.val.clone()
+        let base = s.flow.clone()
+        // base value is carried in flow by caller convention below
+        s.val = base.clone()
+        if member == "length" {
+            if base.starts_with("s:") {
+                s.val = "n:${base.len() - 2}"
+            } else if base.starts_with("l:") {
+                let sel = base[2..base.len()].clone()
+                let captures = query_matches_opts(s.html, s.url, sel, true)
+                s.val = "n:${capture_count(captures)}"
+            } else if base.starts_with("e:") {
+                let sel = base[2..base.len()].clone()
+                s.val = "n:${js_element_text(s.html, s.url, sel).len()}"
+            } else {
+                s.val = "u:"
+            }
+        } else if member == "textContent" || member == "innerText" {
+            if base.starts_with("e:") {
+                let sel = base[2..base.len()].clone()
+                let rec = js_first_match(s.html, s.url, sel)
+                if rec == "" {
+                    s.err = "TypeError: querySelector('$sel') matched nothing"
+                    return s
+                }
+                s.val = "s:${js_clean(js_element_text(s.html, s.url, sel))}"
+            } else {
+                s.val = "u:"
+            }
+        } else if member == "tagName" || member == "id" || member == "className" {
+            if base.starts_with("e:") {
+                let sel = base[2..base.len()].clone()
+                let rec = js_first_match(s.html, s.url, sel)
+                if rec == "" {
+                    s.err = "TypeError: querySelector('$sel') matched nothing"
+                    return s
+                }
+                let f = rec.split(field_sep())
+                if member == "tagName" {
+                    s.val = "s:${upper_ascii(f[0].clone())}"
+                } else if member == "id" {
+                    s.val = "s:${f[1].clone()}"
+                } else {
+                    s.val = "s:${collapse_ws(f[2].clone())}"
+                }
+            } else {
+                s.val = "u:"
+            }
+        } else if member == "toUpperCase" || member == "toLowerCase" || member == "trim" ||
+                  member == "includes" || member == "startsWith" || member == "endsWith" {
+            let text = js_display(base)
+            s = js_parse_args(move s)
+            if s.err != "" { return s }
+            let arg = js_display(s.val)
+            if member == "toUpperCase" { s.val = "s:${js_clean(upper_ascii(text))}" }
+            else if member == "toLowerCase" { s.val = "s:${js_clean(lower_ascii(text))}" }
+            else if member == "trim" { s.val = "s:${js_clean(text.trim())}" }
+            else if member == "includes" { s.val = if text.contains(arg) { "b:true" } else { "b:false" } }
+            else if member == "startsWith" { s.val = if text.starts_with(arg) { "b:true" } else { "b:false" } }
+            else { s.val = if text.ends_with(arg) { "b:true" } else { "b:false" } }
+        } else {
+            s.err = "TypeError: unsupported member .$member in JS-lite"
+            return s
+        }
+        s.flow = s.val.clone()
+    }
+    s
+}
+
+fn js_primary(move st: Js) -> Js {
+    let s = js_ws(move st)
+    if s.err != "" { return s }
+    let b = js_peek(s)
+    if b == 40 {
+        s.pos = s.pos + 1
+        s = js_parse_expr(move s)
+        s = js_ws(move s)
+        if js_peek(s) == 41 { s.pos = s.pos + 1 }
+        s.flow = s.val.clone()
+        return js_postfix(move s)
+    }
+    if b == 34 || b == 39 || b == 96 {
+        s = js_parse_string(move s)
+        s.flow = s.val.clone()
+        return js_postfix(move s)
+    }
+    if (b >= 48 && b <= 57) || (b == 46 && s.pos + 1 < s.src.len() &&
+        s.src.byte(s.pos + 1) >= 48 && s.src.byte(s.pos + 1) <= 57) {
+        let start = s.pos
+        while s.pos < s.src.len() {
+            let c = s.src.byte(s.pos)
+            let ok = (c >= 48 && c <= 57) || c == 46 || c == 101 || c == 69
+            if ok { s.pos = s.pos + 1 } else { break }
+        }
+        let text = s.src[start..s.pos].clone()
+        let f = try { std.num.parse_f64(text)? } catch { _ => 0.0 }
+        s.val = "n:${js_num_str(f)}"
+        s.flow = s.val.clone()
+        return js_postfix(move s)
+    }
+    if js_is_ident_start(b) {
+        s = js_read_ident(move s)
+        let name = s.val.clone()
+        if name == "true" || name == "false" {
+            s.val = "b:$name"
+            s.flow = s.val.clone()
+            return js_postfix(move s)
+        }
+        if name == "null" {
+            s.val = "z:"
+            s.flow = s.val.clone()
+            return js_postfix(move s)
+        }
+        if name == "undefined" {
+            s.val = "u:"
+            s.flow = s.val.clone()
+            return js_postfix(move s)
+        }
+        if name == "document" {
+            s = js_ws(move s)
+            if js_peek(s) == 46 {
+                s.pos = s.pos + 1
+                s = js_read_ident(move s)
+                let member = s.val.clone()
+                if member == "title" {
+                    s.val = "s:${js_clean(page_title(s.html))}"
+                    s.flow = s.val.clone()
+                    return js_postfix(move s)
+                }
+                if member == "URL" {
+                    s.val = "s:${js_clean(s.url)}"
+                    s.flow = s.val.clone()
+                    return js_postfix(move s)
+                }
+                if member == "querySelector" || member == "querySelectorAll" {
+                    s = js_parse_args(move s)
+                    if s.err != "" { return s }
+                    let sel = js_display(s.val)
+                    s.val = if member == "querySelector" { "e:$sel" } else { "l:$sel" }
+                    s.flow = s.val.clone()
+                    return js_postfix(move s)
+                }
+                s.err = "TypeError: unsupported document.$member in JS-lite"
+                return s
+            }
+            s.val = "e:html"
+            s.flow = s.val.clone()
+            return s
+        }
+        if name == "console" {
+            s = js_ws(move s)
+            if js_peek(s) == 46 {
+                s.pos = s.pos + 1
+                s = js_read_ident(move s)
+                if s.val == "log" || s.val == "warn" || s.val == "error" {
+                    s = js_parse_args(move s)
+                    if s.err != "" { return s }
+                    s.log.push(js_display(s.val))
+                    if s.flow != "" {
+                        s.log.push(" ")
+                        s.log.push(js_display(s.flow))
+                    }
+                    s.log.push("\n")
+                    s.val = "u:"
+                    s.flow = s.val.clone()
+                    return s
+                }
+            }
+            s.err = "TypeError: unsupported console member in JS-lite"
+            return s
+        }
+        if name == "Math" {
+            s = js_ws(move s)
+            if js_peek(s) == 46 {
+                s.pos = s.pos + 1
+                s = js_read_ident(move s)
+                let member = s.val.clone()
+                s = js_parse_args(move s)
+                if s.err != "" { return s }
+                let x = js_num(s.val)
+                let y = if s.flow != "" { js_num(s.flow) } else { x }
+                let r: f64 = 0.0
+                if member == "floor" {
+                    r = if x >= 0.0 || x.to_i64().to_f64() == x { x.to_i64().to_f64() } else { (x.to_i64() - 1).to_f64() }
+                } else if member == "ceil" {
+                    r = if x <= 0.0 || x.to_i64().to_f64() == x { x.to_i64().to_f64() } else { (x.to_i64() + 1).to_f64() }
+                } else if member == "round" {
+                    r = (x + 0.5).to_i64().to_f64()
+                    if x < 0.0 { r = (x - 0.5).to_i64().to_f64() }
+                } else if member == "abs" {
+                    r = if x < 0.0 { -x } else { x }
+                } else if member == "max" {
+                    r = if x > y { x } else { y }
+                } else if member == "min" {
+                    r = if x < y { x } else { y }
+                } else {
+                    s.err = "TypeError: unsupported Math.$member in JS-lite"
+                    return s
+                }
+                s.val = "n:${js_num_str(r)}"
+                s.flow = s.val.clone()
+                return js_postfix(move s)
+            }
+            s.err = "TypeError: unsupported Math use in JS-lite"
+            return s
+        }
+        if name == "String" || name == "Number" || name == "Boolean" {
+            s = js_parse_args(move s)
+            if s.err != "" { return s }
+            if name == "String" {
+                s.val = "s:${js_clean(js_display(s.val))}"
+            } else if name == "Number" {
+                s.val = "n:${js_num_str(js_num(s.val))}"
+            } else {
+                s.val = if js_truthy(s.val) { "b:true" } else { "b:false" }
+            }
+            s.flow = s.val.clone()
+            return js_postfix(move s)
+        }
+        let found = js_env_get(s.env, name)
+        if found == "" {
+            s.err = "ReferenceError: $name is not defined"
+            return s
+        }
+        s.val = found
+        s.flow = s.val.clone()
+        return js_postfix(move s)
+    }
+    s.err = "SyntaxError: unexpected token in JS-lite"
+    s
+}
+
+fn js_unary(move st: Js) -> Js {
+    let s = js_ws(move st)
+    if js_starts(s, "typeof ") || js_starts(s, "typeof(") {
+        s.pos = s.pos + 6
+        s = js_unary(move s)
+        if s.err != "" { return s }
+        s.val = "s:${js_typeof(s.val)}"
+        return s
+    }
+    let b = js_peek(s)
+    if b == 33 {
+        s.pos = s.pos + 1
+        s = js_unary(move s)
+        if s.err != "" { return s }
+        s.val = if js_truthy(s.val) { "b:false" } else { "b:true" }
+        return s
+    }
+    if b == 45 {
+        s.pos = s.pos + 1
+        s = js_unary(move s)
+        if s.err != "" { return s }
+        s.val = "n:${js_num_str(-js_num(s.val))}"
+        return s
+    }
+    if b == 43 {
+        s.pos = s.pos + 1
+        s = js_unary(move s)
+        if s.err != "" { return s }
+        s.val = "n:${js_num_str(js_num(s.val))}"
+        return s
+    }
+    js_primary(move s)
+}
+
+fn js_binary_level(move st: Js, level: u64) -> Js {
+    let s = if level == 0 { js_unary(move st) } else { js_binary_level(move st, level - 1) }
+    while true {
+        if s.err != "" { return s }
+        let save = s.pos
+        s = js_ws(move s)
+        let op: str = ""
+        if level == 0 {
+            if js_starts(s, "*") && !js_starts(s, "**") { op = "*" }
+            else if js_starts(s, "/") { op = "/" }
+            else if js_starts(s, "%") { op = "%" }
+        } else if level == 1 {
+            if js_starts(s, "+") && !js_starts(s, "++") && !js_starts(s, "+=") { op = "+" }
+            else if js_starts(s, "-") && !js_starts(s, "--") && !js_starts(s, "-=") { op = "-" }
+        } else if level == 2 {
+            if js_starts(s, "<=") { op = "<=" }
+            else if js_starts(s, ">=") { op = ">=" }
+            else if js_starts(s, "<") { op = "<" }
+            else if js_starts(s, ">") { op = ">" }
+        } else if level == 3 {
+            if js_starts(s, "===") { op = "===" }
+            else if js_starts(s, "!==") { op = "!==" }
+            else if js_starts(s, "==") { op = "==" }
+            else if js_starts(s, "!=") { op = "!=" }
+        } else if level == 4 {
+            if js_starts(s, "&&") { op = "&&" }
+        } else if level == 5 {
+            if js_starts(s, "||") { op = "||" }
+        }
+        if op == "" {
+            s.pos = save
+            return s
+        }
+        // do not eat a comment start as division
+        if op == "/" && (js_starts(s, "//") || js_starts(s, "/*")) {
+            s.pos = save
+            return s
+        }
+        s.pos = s.pos + op.len()
+        let left = s.val.clone()
+        s = if level == 0 { js_unary(move s) } else { js_binary_level(move s, level - 1) }
+        if s.err != "" { return s }
+        let right = s.val.clone()
+        if op == "&&" {
+            s.val = if js_truthy(left) { right } else { left }
+        } else if op == "||" {
+            s.val = if js_truthy(left) { left } else { right }
+        } else if op == "+" {
+            if left.starts_with("s:") || right.starts_with("s:") ||
+               left.starts_with("e:") || right.starts_with("e:") {
+                s.val = "s:${js_clean(js_display(left))}${js_clean(js_display(right))}"
+            } else {
+                s.val = "n:${js_num_str(js_num(left) + js_num(right))}"
+            }
+        } else if op == "-" {
+            s.val = "n:${js_num_str(js_num(left) - js_num(right))}"
+        } else if op == "*" {
+            s.val = "n:${js_num_str(js_num(left) * js_num(right))}"
+        } else if op == "/" {
+            let d = js_num(right)
+            if d == 0.0 {
+                s.val = if js_num(left) == 0.0 { "n:NaN" } else if js_num(left) > 0.0 { "n:Infinity" } else { "n:-Infinity" }
+            } else {
+                s.val = "n:${js_num_str(js_num(left) / d)}"
+            }
+        } else if op == "%" {
+            let d = js_num(right).to_i64()
+            if d == 0 {
+                s.val = "n:NaN"
+            } else {
+                s.val = "n:${js_num(left).to_i64() % d}"
+            }
+        } else if op == "===" {
+            s.val = if left == right { "b:true" } else { "b:false" }
+        } else if op == "!==" {
+            s.val = if left != right { "b:true" } else { "b:false" }
+        } else if op == "==" || op == "!=" {
+            let eq = left == right || js_display(left) == js_display(right) ||
+                ((left.starts_with("n:") || right.starts_with("n:")) && js_num(left) == js_num(right))
+            if op == "==" {
+                s.val = if eq { "b:true" } else { "b:false" }
+            } else {
+                s.val = if eq { "b:false" } else { "b:true" }
+            }
+        } else {
+            let both_num = (left.starts_with("n:") || left.starts_with("b:")) &&
+                (right.starts_with("n:") || right.starts_with("b:"))
+            let cmp: i64 = 0
+            if both_num {
+                let a = js_num(left)
+                let b2 = js_num(right)
+                cmp = if a < b2 { -1 } else if a > b2 { 1 } else { 0 }
+            } else {
+                let a = js_display(left)
+                let b2 = js_display(right)
+                cmp = if a < b2 { -1 } else if a > b2 { 1 } else { 0 }
+            }
+            let ok = false
+            if op == "<" { ok = cmp < 0 }
+            else if op == ">" { ok = cmp > 0 }
+            else if op == "<=" { ok = cmp <= 0 }
+            else if op == ">=" { ok = cmp >= 0 }
+            s.val = if ok { "b:true" } else { "b:false" }
+        }
+    }
+    s
+}
+
+fn js_parse_expr(move st: Js) -> Js {
+    let s = js_binary_level(move st, 5)
+    if s.err != "" { return s }
+    let save = s.pos
+    s = js_ws(move s)
+    if js_peek(s) == 63 {
+        let cond = js_truthy(s.val)
+        s.pos = s.pos + 1
+        s = js_parse_expr(move s)
+        if s.err != "" { return s }
+        let yes = s.val.clone()
+        s = js_ws(move s)
+        if js_peek(s) == 58 { s.pos = s.pos + 1 }
+        s = js_parse_expr(move s)
+        if s.err != "" { return s }
+        if cond { s.val = yes }
+        return s
+    }
+    s.pos = save
+    s
+}
+
+fn js_eval_expr(move st: Js, src: str) -> Js {
+    let s = st
+    s.src = src.clone()
+    s.pos = 0
+    s.val = "u:"
+    s = js_parse_expr(move s)
+    if s.err == "" {
+        s = js_ws(move s)
+        if s.pos < s.src.len() {
+            s.err = "SyntaxError: trailing tokens in JS-lite expression"
+        }
+    }
+    s.flow = ""
+    s
+}
+
+// Split a script into statements on ; / newlines / braces outside
+// strings and comments. Braces become their own statements so block
+// structure survives. Records are rec_sep-delimited.
+fn js_split(src: str) -> str {
+    let out: str = ""
+    let cur: str = ""
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == 34 || b == 39 || b == 96 {
+            let q = b
+            cur.push(src[i..i + 1].clone())
+            i = i + 1
+            while i < src.len() {
+                let c = src.byte(i)
+                cur.push(src[i..i + 1].clone())
+                i = i + 1
+                if c == 92 && i < src.len() {
+                    cur.push(src[i..i + 1].clone())
+                    i = i + 1
+                } else if c == q {
+                    break
+                }
+            }
+        } else if b == 47 && i + 1 < src.len() && src.byte(i + 1) == 47 {
+            while i < src.len() && src.byte(i) != 10 { i = i + 1 }
+        } else if b == 47 && i + 1 < src.len() && src.byte(i + 1) == 42 {
+            i = i + 2
+            while i + 1 < src.len() && !(src.byte(i) == 42 && src.byte(i + 1) == 47) {
+                i = i + 1
+            }
+            if i + 1 < src.len() { i = i + 2 }
+            cur.push(" ")
+        } else if b == 40 || b == 91 {
+            depth = depth + 1
+            cur.push(src[i..i + 1].clone())
+            i = i + 1
+        } else if b == 41 || b == 93 {
+            if depth > 0 { depth = depth - 1 }
+            cur.push(src[i..i + 1].clone())
+            i = i + 1
+        } else if depth == 0 && (b == 59 || b == 10) {
+            let t = cur.trim()
+            if t != "" {
+                // newline only ends a statement when it does not look
+                // like a continuation
+                let cont = t.ends_with("+") || t.ends_with("-") || t.ends_with("*") ||
+                    t.ends_with("/") || t.ends_with("=") || t.ends_with(".") ||
+                    t.ends_with(",") || t.ends_with("&&") || t.ends_with("||") ||
+                    t.ends_with("?") || t.ends_with(":")
+                if b == 59 || !cont {
+                    if out != "" { out.push(rec_sep()) }
+                    out.push(js_clean(t))
+                    cur = ""
+                } else {
+                    cur.push(" ")
+                }
+            }
+            i = i + 1
+        } else if depth == 0 && (b == 123 || b == 125) {
+            let t = cur.trim()
+            if t != "" {
+                if out != "" { out.push(rec_sep()) }
+                out.push(js_clean(t))
+                cur = ""
+            }
+            if out != "" { out.push(rec_sep()) }
+            out.push(src[i..i + 1].clone())
+            i = i + 1
+        } else {
+            let n: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            let end = if i + n <= src.len() { i + n } else { src.len() }
+            cur.push(src[i..end].clone())
+            i = end
+        }
+    }
+    let t = cur.trim()
+    if t != "" {
+        if out != "" { out.push(rec_sep()) }
+        out.push(js_clean(t))
+    }
+    out
+}
+
+fn js_stmt_at(stmts: str, idx: u64) -> str {
+    if stmts == "" { return "" }
+    let parts = stmts.split(rec_sep())
+    if idx >= parts.len() { return "" }
+    parts[idx].clone()
+}
+
+fn js_stmt_count(stmts: str) -> u64 {
+    if stmts == "" { return 0 }
+    stmts.split(rec_sep()).len()
+}
+
+// Exclusive end index of the body starting at idx (block or single).
+fn js_body_end(stmts: str, idx: u64) -> u64 {
+    let total = js_stmt_count(stmts)
+    if idx >= total { return total }
+    if js_stmt_at(stmts, idx) == "{" {
+        let depth: u64 = 0
+        let i = idx
+        while i < total {
+            let t = js_stmt_at(stmts, i)
+            if t == "{" { depth = depth + 1 }
+            if t == "}" {
+                depth = depth - 1
+                if depth == 0 { return i + 1 }
+            }
+            i = i + 1
+        }
+        return total
+    }
+    idx + 1
+}
+
+// Text inside the first balanced (...) of a control header.
+fn js_paren_inner(stmt: str) -> str {
+    let at = try { stmt.find("(")? } catch { _ => return "" }
+    let depth: u64 = 0
+    let i = at
+    while i < stmt.len() {
+        let b = stmt.byte(i)
+        if b == 40 { depth = depth + 1 }
+        if b == 41 {
+            depth = depth - 1
+            if depth == 0 {
+                return stmt[at + 1..i].clone()
+            }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+// Index of a top-level assignment operator, or len+100. kind in flow
+// of the returned Js is not used; operator text via js_assign_op.
+fn js_assign_at(stmt: str) -> u64 {
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < stmt.len() {
+        let b = stmt.byte(i)
+        if b == 34 || b == 39 || b == 96 {
+            let q = b
+            i = i + 1
+            while i < stmt.len() {
+                let c = stmt.byte(i)
+                i = i + 1
+                if c == 92 && i < stmt.len() { i = i + 1 }
+                else if c == q { break }
+            }
+        } else if b == 40 || b == 91 {
+            depth = depth + 1
+            i = i + 1
+        } else if b == 41 || b == 93 {
+            if depth > 0 { depth = depth - 1 }
+            i = i + 1
+        } else if depth == 0 && b == 61 {
+            let prev_ok = i == 0 || (stmt.byte(i - 1) != 61 && stmt.byte(i - 1) != 33 &&
+                stmt.byte(i - 1) != 60 && stmt.byte(i - 1) != 62)
+            let next_ok = i + 1 >= stmt.len() || stmt.byte(i + 1) != 61
+            if prev_ok && next_ok { return i }
+            i = i + 1
+        } else {
+            i = i + 1
+        }
+    }
+    stmt.len() + 100
+}
+
+fn js_exec_stmt(move st: Js, stmt_in: str) -> Js {
+    let s = st
+    let stmt = stmt_in.trim()
+    if stmt == "" || stmt == "{" || stmt == "}" { return s }
+    if stmt == "break" || stmt == "continue" {
+        s.flow = stmt
+        return s
+    }
+    if stmt.starts_with("return ") || stmt == "return" {
+        if stmt.len() > 7 {
+            s = js_eval_expr(move s, stmt[7..stmt.len()].clone())
+        } else {
+            s.val = "u:"
+        }
+        s.flow = "return"
+        return s
+    }
+    if stmt.starts_with("function ") || stmt.starts_with("class ") ||
+       stmt.starts_with("async ") || stmt.contains("=>") {
+        s.err = "SyntaxError: functions/classes/arrows are not in JS-lite yet"
+        return s
+    }
+    // i++ / i-- / ++i / --i
+    if stmt.ends_with("++") || stmt.ends_with("--") {
+        let name = stmt[0..stmt.len() - 2].clone().trim()
+        let cur = js_env_get(s.env, name)
+        if cur == "" {
+            s.err = "ReferenceError: $name is not defined"
+            return s
+        }
+        let delta: f64 = if stmt.ends_with("++") { 1.0 } else { -1.0 }
+        let nv = "n:${js_num_str(js_num(cur) + delta)}"
+        s.env = js_env_set(s.env, name, nv)
+        s.val = cur
+        return s
+    }
+    let at = js_assign_at(stmt)
+    if at <= stmt.len() {
+        let lhs = stmt[0..at].clone().trim()
+        let rhs = stmt[at + 1..stmt.len()].clone().trim()
+        let compound: str = ""
+        if lhs.ends_with("+") || lhs.ends_with("-") || lhs.ends_with("*") || lhs.ends_with("/") {
+            compound = lhs[lhs.len() - 1..lhs.len()].clone()
+            lhs = lhs[0..lhs.len() - 1].clone().trim()
+        }
+        let decl = false
+        if lhs.starts_with("let ") || lhs.starts_with("const ") || lhs.starts_with("var ") {
+            decl = true
+            let sp = try { lhs.find(" ")? } catch { _ => 0 }
+            lhs = lhs[sp + 1..lhs.len()].clone().trim()
+        }
+        s = js_eval_expr(move s, rhs)
+        if s.err != "" { return s }
+        let value = s.val.clone()
+        if compound != "" && !decl {
+            let cur: str = ""
+            if lhs == "document.title" {
+                cur = "s:${js_clean(page_title(s.html))}"
+            } else {
+                cur = js_env_get(s.env, lhs)
+            }
+            if cur != "" {
+                if compound == "+" {
+                    if cur.starts_with("s:") || value.starts_with("s:") {
+                        value = "s:${js_clean(js_display(cur))}${js_clean(js_display(value))}"
+                    } else {
+                        value = "n:${js_num_str(js_num(cur) + js_num(value))}"
+                    }
+                } else if compound == "-" {
+                    value = "n:${js_num_str(js_num(cur) - js_num(value))}"
+                } else if compound == "*" {
+                    value = "n:${js_num_str(js_num(cur) * js_num(value))}"
+                } else if compound == "/" {
+                    let d = js_num(value)
+                    value = if d == 0.0 { "n:NaN" } else { "n:${js_num_str(js_num(cur) / d)}" }
+                }
+            }
+        }
+        if lhs == "document.title" {
+            s.html = js_set_title(s.html, js_display(value))
+            s.val = value
+            return s
+        }
+        if lhs.ends_with(".textContent") || lhs.ends_with(".innerText") {
+            let dot = lhs.len() - 12
+            if lhs.ends_with(".innerText") { dot = lhs.len() - 10 }
+            let target = lhs[0..dot].clone().trim()
+            let sel: str = ""
+            if target.starts_with("document.querySelector(") {
+                let inner = js_paren_inner(target)
+                s = js_eval_expr(move s, inner)
+                if s.err != "" { return s }
+                sel = js_display(s.val)
+            } else {
+                let held = js_env_get(s.env, target)
+                if held.starts_with("e:") {
+                    sel = held[2..held.len()].clone()
+                } else {
+                    s.err = "TypeError: $target is not an element in JS-lite"
+                    return s
+                }
+            }
+            if js_first_match(s.html, s.url, sel) == "" {
+                s.err = "TypeError: querySelector('$sel') matched nothing"
+                return s
+            }
+            s.html = js_set_element_text(s.html, sel, js_display(value))
+            s.val = value
+            return s
+        }
+        // plain identifier assignment / declaration
+        let ok = lhs.len() > 0 && js_is_ident_start(lhs.byte(0).to_u64())
+        let k: u64 = 0
+        while ok && k < lhs.len() {
+            if !js_is_ident(lhs.byte(k).to_u64()) { ok = false }
+            k = k + 1
+        }
+        if !ok {
+            s.err = "SyntaxError: unsupported assignment target '$lhs' in JS-lite"
+            return s
+        }
+        s.env = js_env_set(s.env, lhs, value)
+        s.val = value
+        return s
+    }
+    // declaration without initializer
+    if stmt.starts_with("let ") || stmt.starts_with("const ") || stmt.starts_with("var ") {
+        let sp = try { stmt.find(" ")? } catch { _ => 0 }
+        let name = stmt[sp + 1..stmt.len()].clone().trim()
+        s.env = js_env_set(s.env, name, "u:")
+        s.val = "u:"
+        return s
+    }
+    js_eval_expr(move s, stmt)
+}
+
+fn js_exec_range(move st: Js, stmts: str, start: u64, end: u64) -> Js {
+    let s = st
+    let i = start
+    while i < end && s.err == "" && s.flow == "" {
+        let stmt = js_stmt_at(stmts, i)
+        if stmt == "{" {
+            let body_end = js_body_end(stmts, i)
+            s = js_exec_range(move s, stmts, i + 1, if body_end > 0 { body_end - 1 } else { body_end })
+            i = body_end
+        } else if stmt.starts_with("if ") || stmt.starts_with("if(") {
+            let cond_src = js_paren_inner(stmt)
+            s = js_eval_expr(move s, cond_src)
+            if s.err != "" { return s }
+            let cond = js_truthy(s.val)
+            let then_start = i + 1
+            let then_end = js_body_end(stmts, then_start)
+            let else_start = then_end
+            let else_end = then_end
+            let has_else = else_start < end && (js_stmt_at(stmts, else_start) == "else" ||
+                js_stmt_at(stmts, else_start).starts_with("else "))
+            if has_else {
+                let else_stmt = js_stmt_at(stmts, else_start)
+                if else_stmt.starts_with("else if") {
+                    // treat else-if as a nested if statement at else_start+? :
+                    // rewrite by executing a synthetic range is complex;
+                    // support by recursing on a one-statement script.
+                    else_end = js_body_end(stmts, else_start + 1)
+                    if js_stmt_at(stmts, else_start + 1) == "{" {
+                        else_end = js_body_end(stmts, else_start + 1)
+                    }
+                } else {
+                    else_end = js_body_end(stmts, else_start + 1)
+                }
+            }
+            if cond {
+                let inner_start = if js_stmt_at(stmts, then_start) == "{" { then_start + 1 } else { then_start }
+                let inner_end = if js_stmt_at(stmts, then_start) == "{" && then_end > 0 { then_end - 1 } else { then_end }
+                s = js_exec_range(move s, stmts, inner_start, inner_end)
+            } else if has_else {
+                let else_stmt = js_stmt_at(stmts, else_start)
+                if else_stmt.starts_with("else if") {
+                    let nested = else_stmt[5..else_stmt.len()].clone()
+                    let sub = nested
+                    let j = else_start + 1
+                    while j < else_end {
+                        sub.push("\n")
+                        sub.push(js_stmt_at(stmts, j))
+                        if js_stmt_at(stmts, j) != "{" && js_stmt_at(stmts, j) != "}" {
+                            sub.push(";")
+                        }
+                        j = j + 1
+                    }
+                    let sub_state = js_eval(s.html, s.url, sub, s.env)
+                    s.html = sub_state.html
+                    s.env = sub_state.env
+                    s.log.push(sub_state.log)
+                    s.err = sub_state.err
+                    s.val = sub_state.val
+                    s.flow = sub_state.flow
+                } else {
+                    let body_start = else_start + 1
+                    let inner_start = if js_stmt_at(stmts, body_start) == "{" { body_start + 1 } else { body_start }
+                    let inner_end = if js_stmt_at(stmts, body_start) == "{" && else_end > 0 { else_end - 1 } else { else_end }
+                    s = js_exec_range(move s, stmts, inner_start, inner_end)
+                }
+            }
+            i = if has_else { else_end } else { then_end }
+        } else if stmt.starts_with("while ") || stmt.starts_with("while(") {
+            let cond_src = js_paren_inner(stmt)
+            let body_start = i + 1
+            let body_end = js_body_end(stmts, body_start)
+            let inner_start = if js_stmt_at(stmts, body_start) == "{" { body_start + 1 } else { body_start }
+            let inner_end = if js_stmt_at(stmts, body_start) == "{" && body_end > 0 { body_end - 1 } else { body_end }
+            let iter: u64 = 0
+            while iter < 1000 && s.err == "" {
+                s = js_eval_expr(move s, cond_src)
+                if s.err != "" { return s }
+                if !js_truthy(s.val) { break }
+                s.flow = ""
+                s = js_exec_range(move s, stmts, inner_start, inner_end)
+                if s.flow == "break" {
+                    s.flow = ""
+                    break
+                }
+                if s.flow == "return" { return s }
+                s.flow = ""
+                iter = iter + 1
+            }
+            if iter >= 1000 && s.err == "" {
+                s.err = "RangeError: JS-lite loop cap (1000 iterations) exceeded"
+                return s
+            }
+            i = body_end
+        } else if stmt.starts_with("for ") || stmt.starts_with("for(") {
+            let inner = js_paren_inner(stmt)
+            let parts = inner.split(";")
+            if parts.len() != 3 {
+                s.err = "SyntaxError: JS-lite for needs (init; cond; step)"
+                return s
+            }
+            let body_start = i + 1
+            let body_end = js_body_end(stmts, body_start)
+            let inner_start = if js_stmt_at(stmts, body_start) == "{" { body_start + 1 } else { body_start }
+            let inner_end = if js_stmt_at(stmts, body_start) == "{" && body_end > 0 { body_end - 1 } else { body_end }
+            if parts[0].trim() != "" {
+                s = js_exec_stmt(move s, parts[0].clone())
+                if s.err != "" { return s }
+            }
+            let iter: u64 = 0
+            while iter < 1000 && s.err == "" {
+                if parts[1].trim() != "" {
+                    s = js_eval_expr(move s, parts[1].clone())
+                    if s.err != "" { return s }
+                    if !js_truthy(s.val) { break }
+                }
+                s.flow = ""
+                s = js_exec_range(move s, stmts, inner_start, inner_end)
+                if s.flow == "break" {
+                    s.flow = ""
+                    break
+                }
+                if s.flow == "return" { return s }
+                s.flow = ""
+                if parts[2].trim() != "" {
+                    s = js_exec_stmt(move s, parts[2].clone())
+                    if s.err != "" { return s }
+                }
+                iter = iter + 1
+            }
+            if iter >= 1000 && s.err == "" {
+                s.err = "RangeError: JS-lite loop cap (1000 iterations) exceeded"
+                return s
+            }
+            i = body_end
+        } else if stmt == "else" || stmt.starts_with("else ") {
+            // stray else (handled by if above): skip its body
+            i = js_body_end(stmts, i + 1)
+        } else {
+            s = js_exec_stmt(move s, stmt)
+            i = i + 1
+        }
+    }
+    s.next = i
+    s
+}
+
+fn js_eval(html: str, url: str, script: str, env: str) -> Js {
+    let s = Js {
+        src: script.clone(),
+        pos: 0,
+        env: env.clone(),
+        html: html.clone(),
+        url: url.clone(),
+        log: "",
+        err: "",
+        val: "u:",
+        flow: "",
+        next: 0,
+    }
+    if script.len() > 100000 {
+        s.err = "RangeError: JS-lite script cap (100 KB) exceeded"
+        return s
+    }
+    let stmts = js_split(script)
+    if js_stmt_count(stmts) > 5000 {
+        s.err = "RangeError: JS-lite statement cap (5000) exceeded"
+        return s
+    }
+    s = js_exec_range(move s, stmts, 0, js_stmt_count(stmts))
+    if s.flow == "return" { s.flow = "" }
+    s
+}
+
+// Inline <script> contents in document order, rec_sep-delimited.
+// External (src=) and non-JS type scripts are skipped, never fetched.
+fn js_inline_scripts(html: str) -> str {
+    let out: str = ""
+    let lower = lower_ascii(html)
+    let i: u64 = 0
+    while i < html.len() {
+        let rest = lower[i..html.len()].clone()
+        let at = try { rest.find("<script")? } catch { _ => return out }
+        let tag_at = i + at
+        let tag_rest = html[tag_at..html.len()].clone()
+        let gt = try { tag_rest.find(">")? } catch { _ => return out }
+        let tag = if gt > 1 { tag_rest[1..gt].clone() } else { "" }
+        let body_at = tag_at + gt + 1
+        let body_lower = lower[body_at..html.len()].clone()
+        let end = try { body_lower.find("</script")? } catch { _ => body_lower.len() }
+        let body = html[body_at..body_at + end].clone()
+        let typ = lower_ascii(attr(tag, "type"))
+        let is_js = typ == "" || typ == "text/javascript" || typ == "application/javascript"
+        if attr(tag, "src") == "" && is_js && body.trim() != "" {
+            if out != "" { out.push(rec_sep()) }
+            out.push(js_clean(body))
+        }
+        i = body_at + end + 9
+    }
+    out
+}
+
+// Run inline scripts (shared globals, document order). Errors stop
+// later scripts, as a thrown error would; mutated HTML is returned.
+fn js_run_inline(html: str, url: str) -> str {
+    let scripts = js_inline_scripts(html)
+    if scripts == "" { return html.clone() }
+    let parts = scripts.split(rec_sep())
+    let cur = html.clone()
+    let env: str = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        let st = js_eval(cur, url, parts[i].clone(), env)
+        cur = st.html
+        env = st.env
+        if st.err != "" { return cur }
+        i = i + 1
+    }
+    cur
+}
+
+fn js_result_json(st: Js) -> str {
+    let result = if st.val.starts_with("s:") {
+        "\"${json_escape(js_display(st.val))}\""
+    } else if st.val.starts_with("n:") {
+        let d = js_display(st.val)
+        if d == "NaN" || d == "Infinity" || d == "-Infinity" { "\"$d\"" } else { d }
+    } else if st.val.starts_with("b:") {
+        js_display(st.val)
+    } else if st.val.starts_with("z:") {
+        "null"
+    } else if st.val.starts_with("e:") || st.val.starts_with("l:") {
+        "\"${json_escape(js_display(st.val))}\""
+    } else {
+        "null"
+    }
+    let console_items: str = ""
+    if st.log != "" {
+        let lines = st.log.split("\n")
+        let i: u64 = 0
+        let first = true
+        while i < lines.len() {
+            if lines[i] != "" || i + 1 < lines.len() {
+                if !(i == lines.len() - 1 && lines[i] == "") {
+                    if !first { console_items.push(",") }
+                    first = false
+                    console_items.push("\"${json_escape(lines[i].clone())}\"")
+                }
+            }
+            i = i + 1
+        }
+    }
+    "{\"result\":$result,\"console\":[$console_items],\"title\":\"${json_escape(page_title(st.html))}\",\"error\":\"${json_escape(st.err)}\"}"
+}
+
 // ---- MCP server (stdio JSON-RPC), native Blood ----
 // Tools: fetch(url)->markdown, links(url), outline(url), meta(url),
 // query(url, selector)->JSON matches (DOM-lite).
@@ -1609,7 +3004,7 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
     if method == "initialize" {
         let pv = json_field_str(line, "protocolVersion")
         let ver = if pv == "" { "2024-11-05" } else { pv }
-        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.5.0\"}}}"
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.6.0\"}}}"
     }
     if method == "notifications/initialized" || method == "notifications/cancelled" {
         return ""
@@ -1618,8 +3013,8 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
         return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
     }
     if method == "tools/list" {
-        let tool = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"},\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden elements (default false: CSS-lite visibility filtering)\"}},\"required\":[\"url\"]}"
-        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"fetch\",\"description\":\"Fetch a URL and return clean Markdown, hidden elements excluded (Blood headless browser core)\",\"inputSchema\":$tool},{\"name\":\"links\",\"description\":\"Fetch a URL and list its outgoing http(s) links\",\"inputSchema\":$tool},{\"name\":\"outline\",\"description\":\"Fetch a URL and return its heading outline\",\"inputSchema\":$tool},{\"name\":\"meta\",\"description\":\"Fetch a URL and return title/description/OpenGraph metadata as JSON\",\"inputSchema\":$tool},{\"name\":\"query\",\"description\":\"Fetch a URL and return elements matching a CSS selector as JSON (DOM-lite: tag, #id, .class, tag.class, [attr], [attr=value], descendant, child >, comma lists; no pseudo-classes; hidden elements excluded unless include_hidden)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"},\"selector\":{\"type\":\"string\",\"description\":\"CSS selector, e.g. div p.intro\"},\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden elements (default false)\"}},\"required\":[\"url\",\"selector\"]}}]}}"
+        let tool = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"},\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden elements (default false: CSS-lite visibility filtering)\"},\"js\":{\"type\":\"boolean\",\"description\":\"Run inline scripts with JS-lite before extracting (default false)\"}},\"required\":[\"url\"]}"
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"fetch\",\"description\":\"Fetch a URL and return clean Markdown, hidden elements excluded (Blood headless browser core)\",\"inputSchema\":$tool},{\"name\":\"links\",\"description\":\"Fetch a URL and list its outgoing http(s) links\",\"inputSchema\":$tool},{\"name\":\"outline\",\"description\":\"Fetch a URL and return its heading outline\",\"inputSchema\":$tool},{\"name\":\"meta\",\"description\":\"Fetch a URL and return title/description/OpenGraph metadata as JSON\",\"inputSchema\":$tool},{\"name\":\"query\",\"description\":\"Fetch a URL and return elements matching a CSS selector as JSON (DOM-lite: tag, #id, .class, tag.class, [attr], [attr=value], descendant, child >, comma lists; no pseudo-classes; hidden elements excluded unless include_hidden)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"},\"selector\":{\"type\":\"string\",\"description\":\"CSS selector, e.g. div p.intro\"},\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden elements (default false)\"}},\"required\":[\"url\",\"selector\"]}},{\"name\":\"eval\",\"description\":\"Fetch a URL, run inline scripts, then evaluate a JS-lite script (document.title, querySelector textContent read/write, console.log); returns JSON result/console/title/error\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch, or about:blank\"},\"script\":{\"type\":\"string\",\"description\":\"JS-lite script to evaluate\"}},\"required\":[\"url\",\"script\"]}}]}}"
     }
     if method == "tools/call" {
         let name = json_field_str(line, "name")
@@ -1627,7 +3022,7 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
         if url == "" {
             return mcp_error(id, "-32602", "missing required argument: url")
         }
-        if name != "fetch" && name != "links" && name != "outline" && name != "meta" && name != "query" {
+        if name != "fetch" && name != "links" && name != "outline" && name != "meta" && name != "query" && name != "eval" {
             return mcp_error(id, "-32602", "unknown tool: $name")
         }
         let selector = json_field_str(line, "selector")
@@ -1635,14 +3030,26 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
             return mcp_error(id, "-32602", "missing required argument: selector")
         }
         let include_hidden = json_field_bool(line, "include_hidden")
-        let text = if name == "query" {
-            let html = fetch_raw(url)?
+        let run_js = json_field_bool(line, "js")
+        let text = if name == "eval" {
+            let script = json_field_str(line, "script")
+            if script == "" {
+                return mcp_error(id, "-32602", "missing required argument: script")
+            }
+            let raw = if url == "about:blank" { "<html><head><title></title></head><body></body></html>" } else { fetch_raw(url.clone())? }
+            let page_html = js_run_inline(raw, url.clone())
+            let st = js_eval(page_html, url, script, "")
+            js_result_json(st)
+        } else if name == "query" {
+            let raw = fetch_raw(url.clone())?
+            let html = if run_js { js_run_inline(raw, url.clone()) } else { raw }
             query_json_opts(url, html, selector, include_hidden)
         } else if name == "meta" {
-            let html = fetch_raw(url)?
+            let raw = fetch_raw(url.clone())?
+            let html = if run_js { js_run_inline(raw, url.clone()) } else { raw }
             page_json_opts(url, html, include_hidden)
         } else {
-            let page = fetch(url, include_hidden)?
+            let page = fetch(url, include_hidden, run_js)?
             if name == "links" { extract_links(page) } else if name == "outline" { extract_outline(page) } else { page }
         }
         return mcp_result(id, text)
@@ -1690,18 +3097,54 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             scan = scan + 1
         }
         if args.len() < 1 {
-            std.sys.Stdio.eprintln("usage: sanguine [--json] [--include-hidden] <url> [url...] | sanguine query [--json] [--include-hidden] <url> \"<selector>\" | sanguine mcp | sanguine --version")
+            std.sys.Stdio.eprintln("usage: sanguine [--json] [--include-hidden] [--js] <url> [url...] | sanguine query [--json] [--include-hidden] [--js] <url> \"<selector>\" | sanguine eval [--json] <url|about:blank> \"<script>\" | sanguine mcp | sanguine --version")
             std.sys.Stdio.eprintln("example: sanguine https://example.com/")
             std.sys.Stdio.eprintln("example: sanguine query https://example.com/ \"h1\"")
         } else if args[0] == "mcp" {
             mcp_loop()?
         } else if args[0] == "--version" || args[0] == "-V" {
-            std.sys.Stdio.write_out("sanguine 0.5.0\n")?
+            std.sys.Stdio.write_out("sanguine 0.6.0\n")?
         } else if args[0] == "--help" || args[0] == "-h" {
-            std.sys.Stdio.write_out("sanguine 0.5.0 — headless browser for AI agents, written in Blood\nusage: sanguine [--json] [--include-hidden] <url> [url...]\n       sanguine query [--json] [--include-hidden] <url> \"<selector>\"   (DOM-lite CSS selectors)\n       sanguine --query \"<selector>\" [--json] [--include-hidden] <url>\n       sanguine mcp | sanguine --version\nselectors: tag, #id, .class, tag.class, [attr], [attr=value], descendant (div p), child (div > p), comma lists\nhidden elements (hidden attr, display:none, visibility:hidden, simple <style> rules) are excluded unless --include-hidden\n")?
+            std.sys.Stdio.write_out("sanguine 0.6.0 — headless browser for AI agents, written in Blood\nusage: sanguine [--json] [--include-hidden] [--js] <url> [url...]\n       sanguine query [--json] [--include-hidden] [--js] <url> \"<selector>\"   (DOM-lite CSS selectors)\n       sanguine --query \"<selector>\" [--json] [--include-hidden] [--js] <url>\n       sanguine eval [--json] <url|about:blank> \"<script>\"   (JS-lite)\n       sanguine mcp | sanguine --version\n--js runs inline <script> blocks (JS-lite subset) before extracting\nselectors: tag, #id, .class, tag.class, [attr], [attr=value], descendant (div p), child (div > p), comma lists\nhidden elements (hidden attr, display:none, visibility:hidden, simple <style> rules) are excluded unless --include-hidden\n")?
+        } else if args[0] == "eval" || (args.len() >= 2 && args[0] == "--json" && args[1] == "eval") {
+            let e_json = false
+            let e_url: str = ""
+            let e_script: str = ""
+            let ei: u64 = 0
+            while ei < args.len() {
+                let a = args[ei].clone()
+                if a == "--json" {
+                    e_json = true
+                } else if a == "eval" && e_url == "" && e_script == "" {
+                } else if e_url == "" {
+                    e_url = a
+                } else if e_script == "" {
+                    e_script = a
+                }
+                ei = ei + 1
+            }
+            if e_url == "" || e_script == "" {
+                std.sys.Stdio.eprintln("usage: sanguine eval [--json] <url|about:blank> \"<script>\"")
+            } else {
+                let raw = if e_url == "about:blank" { "<html><head><title></title></head><body></body></html>" } else { fetch_raw(e_url.clone())? }
+                let page_html = js_run_inline(raw, e_url.clone())
+                let st = js_eval(page_html, e_url.clone(), e_script, "")
+                if e_json {
+                    std.sys.Stdio.write_out(js_result_json(st))?
+                    std.sys.Stdio.write_out("\n")?
+                } else {
+                    if st.log != "" { std.sys.Stdio.write_out(st.log)? }
+                    if st.err != "" {
+                        std.sys.Stdio.eprintln(st.err)
+                    } else {
+                        std.sys.Stdio.write_out("${js_display(st.val)}\n")?
+                    }
+                }
+            }
         } else if query_mode {
             let q_json = false
             let q_include_hidden = false
+            let q_js = false
             let q_url: str = ""
             let q_selector: str = ""
             let qi: u64 = 0
@@ -1711,6 +3154,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                     q_json = true
                 } else if a == "--include-hidden" {
                     q_include_hidden = true
+                } else if a == "--js" {
+                    q_js = true
                 } else if a == "query" && q_url == "" && q_selector == "" {
                     // subcommand word: skip
                 } else if a == "--query" {
@@ -1728,7 +3173,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             if q_url == "" || q_selector == "" {
                 std.sys.Stdio.eprintln("usage: sanguine query [--json] [--include-hidden] <url> \"<selector>\"")
             } else {
-                let html = fetch_raw(q_url)?
+                let raw = fetch_raw(q_url.clone())?
+                let html = if q_js { js_run_inline(raw, q_url.clone()) } else { raw }
                 if q_json {
                     std.sys.Stdio.write_out(query_json_opts(q_url, html, q_selector, q_include_hidden))?
                     std.sys.Stdio.write_out("\n")?
@@ -1739,6 +3185,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         } else {
             let json_mode = false
             let include_hidden = false
+            let run_js = false
             let url_count: u64 = 0
             let si: u64 = 0
             while si < args.len() {
@@ -1746,6 +3193,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                     json_mode = true
                 } else if args[si] == "--include-hidden" {
                     include_hidden = true
+                } else if args[si] == "--js" {
+                    run_js = true
                 } else {
                     url_count = url_count + 1
                 }
@@ -1759,14 +3208,15 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                 let i: u64 = 0
                 while i < args.len() {
                     let url = args[i].clone()
-                    if url != "--json" && url != "--include-hidden" {
+                    if url != "--json" && url != "--include-hidden" && url != "--js" {
                         if json_mode {
-                            let html = fetch_raw(url.clone())?
+                            let raw = fetch_raw(url.clone())?
+                            let html = if run_js { js_run_inline(raw, url.clone()) } else { raw }
                             if seen > 0 { std.sys.Stdio.write_out(",\n")? }
                             std.sys.Stdio.write_out(page_json_opts(url.clone(), html, include_hidden))?
                             std.sys.Stdio.write_out("\n")?
                         } else {
-                            let page = fetch(url.clone(), include_hidden)?
+                            let page = fetch(url.clone(), include_hidden, run_js)?
                             std.sys.Stdio.write_out(page)?
                             if seen + 1 < url_count { std.sys.Stdio.write_out("\n---\n\n")? }
                         }
@@ -1927,4 +3377,36 @@ test "v0.5 CSS-lite visibility" {
     assert js.contains("Keep me")
     assert !js.contains("Class gone")
     assert !js.contains("hidden.example")
+}
+
+test "v0.6 JS-lite eval and DOM mutation" {
+    let html = "<html><head><title>Old</title></head><body><h1 id=\"msg\" class=\"lead\">Hello</h1><p class=\"note\">One</p><p class=\"note\">Two</p><script>document.title = 'Inline'; document.querySelector('#msg').textContent = 'From script';</script></body></html>"
+    let url = "https://test.example/page.html"
+    let st = js_eval(html, url, "let x = 6; x * 7", "")
+    assert st.err == ""
+    assert js_display(st.val) == "42"
+    st = js_eval(html, url, "const name = 'Sanguine'; console.log('hi ' + name); name.toUpperCase() + ' ' + name.length", "")
+    assert st.err == ""
+    assert js_display(st.val) == "SANGUINE 8"
+    assert st.log.contains("hi Sanguine")
+    st = js_eval(html, url, "let total = 0; for (let i = 1; i <= 4; i++) { total += i; } if (total === 10) { 'ten' } else { 'no' }", "")
+    assert st.err == ""
+    assert js_display(st.val) == "ten"
+    st = js_eval(html, url, "document.title", "")
+    assert js_display(st.val) == "Old"
+    st = js_eval(html, url, "document.title = 'New Title'; document.querySelector('#msg').textContent = 'Changed'; document.querySelectorAll('.note').length", "")
+    assert st.err == ""
+    assert js_display(st.val) == "2"
+    assert page_title(st.html) == "New Title"
+    assert js_element_text(st.html, url, "#msg") == "Changed"
+    let ran = js_run_inline(html, url)
+    assert page_title(ran) == "Inline"
+    assert js_element_text(ran, url, "#msg") == "From script"
+    st = js_eval(html, url, "const el = document.querySelector('.note'); el.textContent", "")
+    assert js_display(st.val) == "One"
+    st = js_eval(html, url, "missingThing + 1", "")
+    assert st.err.contains("ReferenceError")
+    let js = js_result_json(js_eval(html, url, "console.log('yo'); 1 + 2", ""))
+    assert js.contains("\"result\":3")
+    assert js.contains("\"console\":[\"yo\"]")
 }
