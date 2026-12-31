@@ -769,7 +769,7 @@ fn fetch_native(url: str, include_hidden: bool, run_js: bool) -> str needs { htt
 fn fetch_curl(url: str, include_hidden: bool, run_js: bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command([
         "curl", "-sSL", "--max-time", "20", "--max-filesize", "4194304",
-        "-A", "sanguine/0.6 (Blood; headless)", "--", url.clone(),
+        "-A", "sanguine/0.7 (Blood; headless)", "--", url.clone(),
     ])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -832,7 +832,7 @@ fn fetch_raw_native(url: str) -> str needs { http.Client } fails { http.ClientEr
 fn fetch_raw_curl(url: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command([
         "curl", "-sSL", "--max-time", "20", "--max-filesize", "4194304",
-        "-A", "sanguine/0.6 (Blood; headless)", "--", url.clone(),
+        "-A", "sanguine/0.7 (Blood; headless)", "--", url.clone(),
     ])
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -2861,6 +2861,85 @@ fn js_result_json(st: Js) -> str {
     "{\"result\":$result,\"console\":[$console_items],\"title\":\"${json_escape(page_title(st.html))}\",\"error\":\"${json_escape(st.err)}\"}"
 }
 
+
+// ---- v0.7: robots.txt respect (opt-in) ----
+// --respect-robots / MCP respect_robots: fetch /robots.txt first and
+// refuse paths disallowed for User-agent: sanguine or *. Longest
+// Allow/Disallow prefix wins; * wildcard and $ end-anchor supported
+// in the simple prefix sense. Unreachable/missing robots.txt allows
+// (standard behaviour). Charset decoding + disk cache still roadmap.
+
+fn url_origin_path(url: str) -> str {
+    let scheme_end = try { url.find("://")? } catch { _ => return "$url${field_sep()}/" }
+    let after = url[scheme_end + 3..url.len()].clone()
+    let slash = try { after.find("/")? } catch { _ => after.len() }
+    let origin = url[0..scheme_end + 3 + slash].clone()
+    let path = if slash < after.len() { after[slash..after.len()].clone() } else { "/" }
+    "$origin${field_sep()}$path"
+}
+
+fn robots_rule_matches(rule: str, path: str) -> bool {
+    if rule == "" { return false }
+    let anchored = rule.ends_with("$")
+    let pat = if anchored { rule[0..rule.len() - 1].clone() } else { rule.clone() }
+    let star = try { pat.find("*")? } catch { _ => pat.len() }
+    let prefix = pat[0..star].clone()
+    if anchored && star >= pat.len() {
+        return path == pat
+    }
+    path.starts_with(prefix)
+}
+
+fn robots_allowed(robots: str, path: str) -> bool {
+    let lines = robots.split("\n")
+    let applicable = false
+    let seen_rule = false
+    let best_len: u64 = 0
+    let best_allow = true
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i].clone()
+        let hash = try { raw.find("#")? } catch { _ => raw.len() }
+        let line = raw[0..hash].clone().trim()
+        let lower = lower_ascii(line)
+        if lower.starts_with("user-agent:") {
+            let agent = lower[11..lower.len()].clone().trim()
+            if seen_rule {
+                applicable = false
+                seen_rule = false
+            }
+            if agent == "*" || agent == "sanguine" {
+                applicable = true
+            }
+        } else if applicable && (lower.starts_with("disallow:") || lower.starts_with("allow:")) {
+            seen_rule = true
+            let is_allow = lower.starts_with("allow:")
+            let colon = try { line.find(":")? } catch { _ => line.len() }
+            let rule = line[colon + 1..line.len()].clone().trim()
+            if rule != "" && robots_rule_matches(rule, path) {
+                if rule.len() > best_len || (rule.len() == best_len && is_allow) {
+                    best_len = rule.len()
+                    best_allow = is_allow
+                }
+            }
+        }
+        i = i + 1
+    }
+    best_allow
+}
+
+fn robots_check(url: str) -> str needs { http.Client, std.sys.Process } fails { std.sys.IoError } {
+    let parts = url_origin_path(url).split(field_sep())
+    let origin = parts[0].clone()
+    let path = if parts.len() > 1 { parts[1].clone() } else { "/" }
+    let robots = try { fetch_raw("$origin/robots.txt")? } catch { _ => return "" }
+    if robots_allowed(robots, path) {
+        ""
+    } else {
+        "blocked by robots.txt: $url (User-agent: sanguine/* disallows $path)"
+    }
+}
+
 // ---- MCP server (stdio JSON-RPC), native Blood ----
 // Tools: fetch(url)->markdown, links(url), outline(url), meta(url),
 // query(url, selector)->JSON matches (DOM-lite).
@@ -3004,7 +3083,7 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
     if method == "initialize" {
         let pv = json_field_str(line, "protocolVersion")
         let ver = if pv == "" { "2024-11-05" } else { pv }
-        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.6.0\"}}}"
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sanguine\",\"version\":\"0.7.0\"}}}"
     }
     if method == "notifications/initialized" || method == "notifications/cancelled" {
         return ""
@@ -3013,7 +3092,7 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
         return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
     }
     if method == "tools/list" {
-        let tool = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"},\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden elements (default false: CSS-lite visibility filtering)\"},\"js\":{\"type\":\"boolean\",\"description\":\"Run inline scripts with JS-lite before extracting (default false)\"}},\"required\":[\"url\"]}"
+        let tool = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"},\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden elements (default false: CSS-lite visibility filtering)\"},\"js\":{\"type\":\"boolean\",\"description\":\"Run inline scripts with JS-lite before extracting (default false)\"},\"respect_robots\":{\"type\":\"boolean\",\"description\":\"Refuse paths disallowed by robots.txt (default false)\"}},\"required\":[\"url\"]}"
         return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"fetch\",\"description\":\"Fetch a URL and return clean Markdown, hidden elements excluded (Blood headless browser core)\",\"inputSchema\":$tool},{\"name\":\"links\",\"description\":\"Fetch a URL and list its outgoing http(s) links\",\"inputSchema\":$tool},{\"name\":\"outline\",\"description\":\"Fetch a URL and return its heading outline\",\"inputSchema\":$tool},{\"name\":\"meta\",\"description\":\"Fetch a URL and return title/description/OpenGraph metadata as JSON\",\"inputSchema\":$tool},{\"name\":\"query\",\"description\":\"Fetch a URL and return elements matching a CSS selector as JSON (DOM-lite: tag, #id, .class, tag.class, [attr], [attr=value], descendant, child >, comma lists; no pseudo-classes; hidden elements excluded unless include_hidden)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch\"},\"selector\":{\"type\":\"string\",\"description\":\"CSS selector, e.g. div p.intro\"},\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden elements (default false)\"}},\"required\":[\"url\",\"selector\"]}},{\"name\":\"eval\",\"description\":\"Fetch a URL, run inline scripts, then evaluate a JS-lite script (document.title, querySelector textContent read/write, console.log); returns JSON result/console/title/error\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL to fetch, or about:blank\"},\"script\":{\"type\":\"string\",\"description\":\"JS-lite script to evaluate\"}},\"required\":[\"url\",\"script\"]}}]}}"
     }
     if method == "tools/call" {
@@ -3031,6 +3110,12 @@ fn mcp_handle(line: str) -> str needs { http.Client, std.sys.Process } fails { s
         }
         let include_hidden = json_field_bool(line, "include_hidden")
         let run_js = json_field_bool(line, "js")
+        if json_field_bool(line, "respect_robots") && url != "about:blank" {
+            let blocked = robots_check(url.clone())?
+            if blocked != "" {
+                return mcp_error(id, "-32000", blocked)
+            }
+        }
         let text = if name == "eval" {
             let script = json_field_str(line, "script")
             if script == "" {
@@ -3103,11 +3188,12 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         } else if args[0] == "mcp" {
             mcp_loop()?
         } else if args[0] == "--version" || args[0] == "-V" {
-            std.sys.Stdio.write_out("sanguine 0.6.0\n")?
+            std.sys.Stdio.write_out("sanguine 0.7.0\n")?
         } else if args[0] == "--help" || args[0] == "-h" {
-            std.sys.Stdio.write_out("sanguine 0.6.0 — headless browser for AI agents, written in Blood\nusage: sanguine [--json] [--include-hidden] [--js] <url> [url...]\n       sanguine query [--json] [--include-hidden] [--js] <url> \"<selector>\"   (DOM-lite CSS selectors)\n       sanguine --query \"<selector>\" [--json] [--include-hidden] [--js] <url>\n       sanguine eval [--json] <url|about:blank> \"<script>\"   (JS-lite)\n       sanguine mcp | sanguine --version\n--js runs inline <script> blocks (JS-lite subset) before extracting\nselectors: tag, #id, .class, tag.class, [attr], [attr=value], descendant (div p), child (div > p), comma lists\nhidden elements (hidden attr, display:none, visibility:hidden, simple <style> rules) are excluded unless --include-hidden\n")?
+            std.sys.Stdio.write_out("sanguine 0.7.0 — headless browser for AI agents, written in Blood\nusage: sanguine [--json] [--include-hidden] [--js] <url> [url...]\n       sanguine query [--json] [--include-hidden] [--js] <url> \"<selector>\"   (DOM-lite CSS selectors)\n       sanguine --query \"<selector>\" [--json] [--include-hidden] [--js] <url>\n       sanguine eval [--json] <url|about:blank> \"<script>\"   (JS-lite)\n       sanguine mcp | sanguine --version\n--js runs inline <script> blocks (JS-lite subset) before extracting\nselectors: tag, #id, .class, tag.class, [attr], [attr=value], descendant (div p), child (div > p), comma lists\nhidden elements (hidden attr, display:none, visibility:hidden, simple <style> rules) are excluded unless --include-hidden\n")?
         } else if args[0] == "eval" || (args.len() >= 2 && args[0] == "--json" && args[1] == "eval") {
             let e_json = false
+            let e_robots = false
             let e_url: str = ""
             let e_script: str = ""
             let ei: u64 = 0
@@ -3115,6 +3201,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                 let a = args[ei].clone()
                 if a == "--json" {
                     e_json = true
+                } else if a == "--respect-robots" {
+                    e_robots = true
                 } else if a == "eval" && e_url == "" && e_script == "" {
                 } else if e_url == "" {
                     e_url = a
@@ -3123,8 +3211,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                 }
                 ei = ei + 1
             }
+            let e_blocked = if e_robots && e_url != "" && e_url != "about:blank" { robots_check(e_url.clone())? } else { "" }
             if e_url == "" || e_script == "" {
                 std.sys.Stdio.eprintln("usage: sanguine eval [--json] <url|about:blank> \"<script>\"")
+            } else if e_blocked != "" {
+                std.sys.Stdio.eprintln(e_blocked)
             } else {
                 let raw = if e_url == "about:blank" { "<html><head><title></title></head><body></body></html>" } else { fetch_raw(e_url.clone())? }
                 let page_html = js_run_inline(raw, e_url.clone())
@@ -3145,6 +3236,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             let q_json = false
             let q_include_hidden = false
             let q_js = false
+            let q_robots = false
             let q_url: str = ""
             let q_selector: str = ""
             let qi: u64 = 0
@@ -3156,6 +3248,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                     q_include_hidden = true
                 } else if a == "--js" {
                     q_js = true
+                } else if a == "--respect-robots" {
+                    q_robots = true
                 } else if a == "query" && q_url == "" && q_selector == "" {
                     // subcommand word: skip
                 } else if a == "--query" {
@@ -3170,8 +3264,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                 }
                 qi = qi + 1
             }
+            let q_blocked = if q_robots && q_url != "" { robots_check(q_url.clone())? } else { "" }
             if q_url == "" || q_selector == "" {
                 std.sys.Stdio.eprintln("usage: sanguine query [--json] [--include-hidden] <url> \"<selector>\"")
+            } else if q_blocked != "" {
+                std.sys.Stdio.eprintln(q_blocked)
             } else {
                 let raw = fetch_raw(q_url.clone())?
                 let html = if q_js { js_run_inline(raw, q_url.clone()) } else { raw }
@@ -3186,6 +3283,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             let json_mode = false
             let include_hidden = false
             let run_js = false
+            let respect_robots = false
             let url_count: u64 = 0
             let si: u64 = 0
             while si < args.len() {
@@ -3195,6 +3293,8 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                     include_hidden = true
                 } else if args[si] == "--js" {
                     run_js = true
+                } else if args[si] == "--respect-robots" {
+                    respect_robots = true
                 } else {
                     url_count = url_count + 1
                 }
@@ -3208,8 +3308,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                 let i: u64 = 0
                 while i < args.len() {
                     let url = args[i].clone()
-                    if url != "--json" && url != "--include-hidden" && url != "--js" {
-                        if json_mode {
+                    if url != "--json" && url != "--include-hidden" && url != "--js" && url != "--respect-robots" {
+                        let blocked = if respect_robots { robots_check(url.clone())? } else { "" }
+                        if blocked != "" {
+                            std.sys.Stdio.eprintln(blocked)
+                        } else if json_mode {
                             let raw = fetch_raw(url.clone())?
                             let html = if run_js { js_run_inline(raw, url.clone()) } else { raw }
                             if seen > 0 { std.sys.Stdio.write_out(",\n")? }
@@ -3409,4 +3512,17 @@ test "v0.6 JS-lite eval and DOM mutation" {
     let js = js_result_json(js_eval(html, url, "console.log('yo'); 1 + 2", ""))
     assert js.contains("\"result\":3")
     assert js.contains("\"console\":[\"yo\"]")
+}
+
+test "v0.7 robots.txt respect" {
+    let robots = "User-agent: *\nDisallow: /private/\nAllow: /private/public.html\n\nUser-agent: sanguine\nDisallow: /tmp$\n"
+    assert robots_allowed(robots, "/index.html")
+    assert !robots_allowed(robots, "/private/secret.html")
+    assert robots_allowed(robots, "/private/public.html")
+    assert !robots_allowed(robots, "/tmp")
+    assert robots_allowed(robots, "/tmpfile")
+    assert robots_allowed("", "/anything")
+    let parts = url_origin_path("https://example.com/a/b?x=1").split(field_sep())
+    assert parts[0] == "https://example.com"
+    assert parts[1] == "/a/b?x=1"
 }

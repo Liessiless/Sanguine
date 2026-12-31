@@ -20,8 +20,9 @@ Phases (each independently useful):
    CLI + MCP `eval`, inline scripts with `--js`,
    `document.title`/`querySelector().textContent` read/write.
    Proof of DOM-mutation plumbing, not a full engine.
-6. **0.7 Robustness II** — charset decoding, disk cache, rate
-   limiting, robots.txt respect.
+6. **0.7 robots.txt** ✅ — opt-in `--respect-robots` / MCP
+   `respect_robots`. Charset decoding, disk cache and rate limiting
+   still pending.
 7. **1.0 JS engine** — embed a small JS engine via FFI/WASM + DOM
    shims. Weeks+; unlocks SPA/JS-rendered pages. The real parity
    gate: full Chrome-grade JS, but lighter and agent-first.

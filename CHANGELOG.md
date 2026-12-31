@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0 — 2026-12-31
+
+- Opt-in robots.txt respect: `--respect-robots` on fetch/query/eval
+  CLI modes, `respect_robots: true` on MCP tools. Fetches
+  `/robots.txt`, applies `User-agent: sanguine` and `*` groups,
+  longest Allow/Disallow prefix wins (`*` wildcard, `$` anchor),
+  unreachable/missing robots.txt allows. Blocked URLs are refused
+  with a clear message, never fetched.
+- Version/user-agent now `0.7.0` / `sanguine/0.7`. Tests 7/7.
+- Still roadmap: charset decoding, disk cache, rate limiting.
+
 ## 0.6.0 — 2026-12-31
 
 JS-lite — first JavaScript execution, native Blood subset interpreter

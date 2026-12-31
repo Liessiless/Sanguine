@@ -10,7 +10,7 @@ language built for AI agents — go as a browser core?
 
 ![Sanguine demo — how to connect it to your AI](docs/demo.gif)
 
-## What it does today (v0.6)
+## What it does today (v0.7)
 
 ```sh
 sanguine https://example.com/
@@ -39,6 +39,9 @@ sanguine https://example.com/
 - **v0.6 JS-lite:** a small JavaScript subset interpreter in native
   Blood — `eval`, inline `<script>` execution with `--js`, and an MCP
   `eval` tool (see below). First JS proof, not a full engine.
+- **v0.7 robots.txt:** opt-in `--respect-robots` (CLI) /
+  `respect_robots: true` (MCP) refuses paths disallowed for
+  `User-agent: sanguine` or `*` (longest Allow/Disallow wins).
 
 Output looks like:
 
@@ -237,7 +240,7 @@ blood run -- https://example.com/
 | 0.4 ✅ | DOM-lite | element-stack parser, CSS selectors (tag/#id/.class/[attr]/descendant/child/comma), CLI `query` + MCP `query` tool; pseudo-classes/siblings still to come |
 | 0.5 ✅ | CSS-lite | visibility subset done: `hidden` attr, `aria-hidden`, inline `display:none`/`visibility:hidden`, single tag/.class/#id `<style>` rules with a small documented cascade, hidden subtrees excluded everywhere, `--include-hidden` opt-out; `@media`/compound selectors/external CSS still to come |
 | 0.6 ✅ | JS-lite | native Blood JS-subset interpreter: `eval` CLI + MCP `eval` tool, inline `<script>` with `--js`, `document.title`/`querySelector().textContent` read/write, console.log; functions/objects/async/external scripts still to come |
-| 0.7 | Robustness II | charset decoding, disk cache, rate limiting, robots.txt respect |
+| 0.7 ✅ | robots.txt | opt-in `--respect-robots` / MCP `respect_robots`; charset decoding, disk cache, rate limiting still to come |
 | 1.0 | JS engine | the boss fight: embed/port a JS engine (e.g. QuickJS-class) via Blood FFI/WASM, `document`/`window` shims, fetch/XHR, timers — full Chrome-grade JS, but lighter/agent-first; unlocks JS-rendered pages |
 | 1.1 | Interaction | clicking, forms, cookies/sessions, screenshots (layout + paint), CDP-compatible endpoint for Puppeteer/Playwright |
 
