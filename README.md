@@ -257,4 +257,18 @@ blood guide   # language reference
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE). Credit: Liessiless.
+Copyright (c) 2026 Liessiless.
+
+Sanguine is licensed under the **MIT + No Capture License
+(MITNC-1.1)** — `SPDX-License-Identifier: LicenseRef-MITNC-1.1` —
+a source-available licence (not OSI open source). In short:
+everyone other than an "Excluded Party" (as defined in the
+licence) may use, copy, modify, merge, publish, distribute,
+sublicense, and sell Sanguine, keeping the copyright notice,
+the full licence, and the SPDX identifier with every copy or
+substantial portion. No rights are granted to Excluded Parties,
+and all text-and-data-mining rights are reserved against them.
+The full licence text, including its own preserved copyright
+notice (Copyright (c) 2026 The Shop), is in [LICENSE](LICENSE).
+
+Credit: Liessiless.
